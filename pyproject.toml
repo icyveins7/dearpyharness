@@ -15,6 +15,7 @@ dependencies = [
 
 [project.scripts]
 dearpyharness-acp-bridge = "dearpyharness.tools.bridges:main"
+dearpyharness-gui = "dearpyharness.app:main"
 
 [tool.poetry]
 packages = [{include = "dearpyharness", from = "src"}]
