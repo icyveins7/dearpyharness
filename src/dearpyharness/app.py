@@ -826,9 +826,10 @@ class HarnessGUI:
         dpg.set_value("transcript_text", wrapped)
         line_height = dpg.get_text_size("Ag", font="app_font")[1]
         line_count = wrapped.count("\n") + 1
+        # Keep the input taller than its text so the parent owns vertical scrolling.
         dpg.configure_item(
             "transcript_text",
-            height=max(400, int(line_height * line_count + 12)),
+            height=max(400, int(line_height * line_count + 40)),
         )
         self._transcript_wrap = wrap_width
         self._transcript_dirty = False
