@@ -6,6 +6,7 @@ import asyncio
 import os
 import queue
 import threading
+from pathlib import Path
 from typing import Any
 
 import dearpygui.dearpygui as dpg
@@ -14,6 +15,7 @@ from acp.schema import AgentMessageChunk, TextContentBlock
 from acp.ws import create_websocket_stream
 
 _DEFAULT_ENDPOINT = "ws://127.0.0.1:8765/acp"
+_FONT_PATH = Path(__file__).parent / "assets" / "fonts" / "NotoSans-Regular.ttf"
 
 
 class _HarnessClient(Client):
@@ -451,6 +453,14 @@ def main() -> int:
     gui: HarnessGUI | None = None
     try:
         dpg.configure_app(manual_callback_management=True)
+        with dpg.font_registry() as font_registry:
+            app_font = dpg.add_font(
+                str(_FONT_PATH),
+                16,
+                tag="app_font",
+                parent=font_registry,
+            )
+        dpg.bind_font(app_font)
         gui = HarnessGUI()
         gui.build()
         dpg.create_viewport(title="DearPyHarness", width=960, height=720)
