@@ -12,11 +12,59 @@ from typing import Any
 
 import dearpygui.dearpygui as dpg
 from acp import PROTOCOL_VERSION, Client, connect_to_agent
-from acp.schema import AgentMessageChunk, TextContentBlock
+from acp.schema import AgentCapabilities, AgentMessageChunk, TextContentBlock
 from acp.ws import create_websocket_stream
 
 _DEFAULT_ENDPOINT = "ws://127.0.0.1:8765/acp"
 _FONT_PATH = Path(__file__).parent / "assets" / "fonts" / "NotoSans-Regular.ttf"
+
+
+def _format_session_capabilities(agent_capabilities: AgentCapabilities | None) -> str:
+    """Format the session capabilities advertised by an ACP agent.
+
+    Parameters
+    ----------
+    agent_capabilities : AgentCapabilities | None
+        Capabilities returned by the agent during initialization.
+
+    Returns
+    -------
+    str
+        Human-readable session capability summary.
+    """
+    session_capabilities = (
+        agent_capabilities.session_capabilities if agent_capabilities is not None else None
+    )
+    if session_capabilities is None:
+        return "No session capabilities advertised\nSystem prompt: not advertised"
+
+    lines: list[str] = []
+    system_prompt = session_capabilities.system_prompt
+    if system_prompt is None:
+        lines.append("System prompt: not advertised")
+    else:
+        modes = ["append"]
+        if system_prompt.mode is not None and system_prompt.mode.override is not None:
+            modes.append("override")
+        lines.append(f"System prompt: {', '.join(modes)}")
+
+    capability_labels = (
+        ("list", "List sessions"),
+        ("delete", "Delete sessions"),
+        ("additional_directories", "Additional directories"),
+        ("fork", "Fork sessions"),
+        ("archive", "Archive sessions"),
+        ("status", "Session status"),
+        ("options", "Session options"),
+        ("title", "Set session title"),
+        ("resume", "Resume sessions"),
+        ("close", "Close sessions"),
+    )
+    for attribute, label in capability_labels:
+        if getattr(session_capabilities, attribute) is not None:
+            lines.append(f"{label}: supported")
+
+    return "\n".join(lines)
 
 
 class _HarnessClient(Client):
@@ -153,9 +201,15 @@ class _ACPClientWorker:
             transport = await create_websocket_stream(endpoint, headers=headers)
             connection = connect_to_agent(_HarnessClient(self._events), transport)
             self._connection = connection
-            await connection.initialize(protocol_version=PROTOCOL_VERSION)
+            initialized = await connection.initialize(protocol_version=PROTOCOL_VERSION)
             session = await connection.new_session(cwd=os.getcwd())
             self._session_id = session.session_id
+            self._events.put(
+                (
+                    "session_capabilities",
+                    _format_session_capabilities(initialized.agent_capabilities),
+                )
+            )
             self._events.put(("connected", session.session_id))
             await self._disconnect_event.wait()
         except asyncio.CancelledError:
@@ -264,6 +318,12 @@ class HarnessGUI:
                 width=-1,
             )
             dpg.add_text("Disconnected", tag="connection_status")
+            with dpg.collapsing_header(label="Session capabilities", default_open=False):
+                dpg.add_text(
+                    "Unknown",
+                    tag="session_capabilities_text",
+                    wrap=840,
+                )
             dpg.add_text("Conversation")
             with dpg.child_window(
                 tag="transcript_panel",
@@ -326,6 +386,8 @@ class HarnessGUI:
                 dpg.set_value("connection_status", f"Connected · session {payload}")
                 self._append(f"Connected to ACP session {payload}\n\n")
                 focus_message = True
+            elif event == "session_capabilities":
+                dpg.set_value("session_capabilities_text", payload)
             elif event == "agent_chunk":
                 if not self._agent_turn_open:
                     self._append("Agent: ")
@@ -348,6 +410,7 @@ class HarnessGUI:
                 self._sending = False
                 self._agent_turn_open = False
                 dpg.set_value("connection_status", "Disconnected")
+                dpg.set_value("session_capabilities_text", "Unknown")
 
         self._update_controls()
         self._update_transcript_wrap()
@@ -377,6 +440,7 @@ class HarnessGUI:
             return
         self._connecting = True
         dpg.set_value("connection_status", "Connecting...")
+        dpg.set_value("session_capabilities_text", "Unknown")
         self._update_controls()
         self._worker.connect(endpoint, token)
 
