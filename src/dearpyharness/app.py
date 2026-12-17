@@ -294,8 +294,10 @@ class HarnessGUI:
             dpg.add_input_text(
                 label="",
                 tag="message_input",
-                hint="Type a message and press Enter",
+                multiline=True,
+                height=92,
                 on_enter=True,
+                ctrl_enter_for_new_line=True,
                 callback=self._on_send,
                 width=-1,
                 enabled=False,
@@ -307,7 +309,7 @@ class HarnessGUI:
                     callback=self._on_send,
                     enabled=False,
                 )
-                dpg.add_text("Press Enter to send")
+                dpg.add_text("Enter sends; Ctrl+Enter adds a line")
 
     def process_events(self) -> None:
         """Apply worker events to the Dear PyGui widgets."""
