@@ -315,13 +315,13 @@ class HarnessGUI:
                 self._append(f"\n[Error] {payload}\n")
             elif event == "turn_finished":
                 if self._agent_turn_open:
-                    self._append("\n")
+                    self._append("\n\n")
                 self._agent_turn_open = False
                 self._sending = False
                 focus_message = True
             elif event == "disconnected":
                 if self._agent_turn_open:
-                    self._append("\n")
+                    self._append("\n\n")
                 self._connecting = False
                 self._connected = False
                 self._sending = False
@@ -395,7 +395,7 @@ class HarnessGUI:
         self._sending = True
         self._agent_turn_open = True
         dpg.set_value("message_input", "")
-        self._append(f"You: {text}\nAgent: ")
+        self._append(f"You: {text}\n\nAgent: ")
         self._update_controls()
         self._worker.send_prompt(text)
 
