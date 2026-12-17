@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import queue
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -230,7 +231,9 @@ class HarnessGUI:
         self._connected = False
         self._sending = False
         self._agent_turn_open = False
+        self._transcript_raw = ""
         self._transcript_wrap = 0
+        self._transcript_dirty = True
         self._scroll_pending = False
 
     def build(self) -> None:
@@ -270,7 +273,23 @@ class HarnessGUI:
                 tracked=True,
                 track_offset=1.0,
             ):
-                dpg.add_text("", tag="transcript_text", label="", wrap=800)
+                dpg.add_input_text(
+                    label="",
+                    tag="transcript_text",
+                    multiline=True,
+                    readonly=True,
+                    width=-1,
+                    height=400,
+                )
+            with dpg.theme() as transcript_theme:
+                with dpg.theme_component(dpg.mvInputText):
+                    dpg.add_theme_color(dpg.mvThemeCol_FrameBg, (0, 0, 0, 0))
+                    dpg.add_theme_color(dpg.mvThemeCol_Border, (0, 0, 0, 0))
+                    dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 0, 0)
+            dpg.bind_item_theme("transcript_text", transcript_theme)
+            with dpg.item_handler_registry(tag="transcript_resize_handler"):
+                dpg.add_item_resize_handler(callback=self._on_transcript_resize)
+            dpg.bind_item_handler_registry("transcript_panel", "transcript_resize_handler")
             dpg.add_text("Message")
             dpg.add_input_text(
                 label="",
@@ -400,16 +419,15 @@ class HarnessGUI:
         self._worker.send_prompt(text)
 
     def _append(self, text: str) -> None:
-        """Append text to the read-only transcript.
+        """Append text to the raw transcript buffer.
 
         Parameters
         ----------
         text : str
             Text to append.
         """
-        current = dpg.get_value("transcript_text")
-        dpg.set_value("transcript_text", current + text)
-        self._update_transcript_wrap()
+        self._transcript_raw += text
+        self._transcript_dirty = True
         self._scroll_pending = True
 
     def scroll_transcript_to_bottom(self) -> None:
@@ -420,14 +438,73 @@ class HarnessGUI:
             self._scroll_pending = False
 
     def _update_transcript_wrap(self) -> None:
-        """Set transcript wrapping to the available panel width."""
-        width = dpg.get_item_rect_size("transcript_panel")[0]
-        if width <= 0:
+        """Reflow the selectable transcript to its current pixel width."""
+        width = dpg.get_item_rect_size("transcript_text")[0]
+        if width <= 0 or not self._transcript_raw:
             return
-        wrap_width = max(120, int(width) - 24)
-        if wrap_width != self._transcript_wrap:
-            dpg.configure_item("transcript_text", wrap=wrap_width)
-            self._transcript_wrap = wrap_width
+        wrap_width = max(120, int(width) - 12)
+        if wrap_width == self._transcript_wrap and not self._transcript_dirty:
+            return
+
+        wrapped = self._wrap_transcript(self._transcript_raw, wrap_width)
+        dpg.set_value("transcript_text", wrapped)
+        line_height = dpg.get_text_size("Ag", font="app_font")[1]
+        line_count = wrapped.count("\n") + 1
+        dpg.configure_item(
+            "transcript_text",
+            height=max(400, int(line_height * line_count + 12)),
+        )
+        self._transcript_wrap = wrap_width
+        self._transcript_dirty = False
+
+    def _wrap_transcript(self, text: str, max_width: int) -> str:
+        """Insert display line breaks using the active font's pixel metrics.
+
+        Parameters
+        ----------
+        text : str
+            Original transcript text.
+        max_width : int
+            Maximum line width in pixels.
+
+        Returns
+        -------
+        str
+            Transcript wrapped at word boundaries.
+        """
+        wrapped_lines: list[str] = []
+        for paragraph in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            if not paragraph:
+                wrapped_lines.append("")
+                continue
+
+            indent = paragraph[: len(paragraph) - len(paragraph.lstrip(" \t"))]
+            current_line = ""
+            for token in re.findall(r"\s+|\S+", paragraph):
+                candidate = current_line + token
+                line_width = dpg.get_text_size(candidate, font="app_font")[0]
+                if current_line.strip() and not token.isspace() and line_width > max_width:
+                    wrapped_lines.append(current_line.rstrip())
+                    current_line = indent + token.lstrip()
+                else:
+                    current_line = candidate
+            wrapped_lines.append(current_line)
+
+        return "\n".join(wrapped_lines)
+
+    def _on_transcript_resize(self, sender: Any, app_data: Any, user_data: Any) -> None:
+        """Mark the transcript for reflow after its panel resizes.
+
+        Parameters
+        ----------
+        sender : Any
+            Dear PyGui sender identifier.
+        app_data : Any
+            Resize event data.
+        user_data : Any
+            Optional callback data.
+        """
+        self._transcript_dirty = True
 
     def _update_controls(self) -> None:
         """Enable controls according to connection and prompt state."""
