@@ -11,9 +11,12 @@ import logging
 import os
 import ssl
 import sys
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import suppress
+from pathlib import Path
+from typing import Any
 
 from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
@@ -38,6 +41,8 @@ class ACPBridge(ABC):
         TLS certificate path.
     tls_key : str or None, optional
         TLS private key path.
+    workspace_root : str, Path, or None, optional
+        Host-side directory under which per-session workspaces are created.
     """
 
     def __init__(
@@ -47,6 +52,7 @@ class ACPBridge(ABC):
         auth_token: str | None = None,
         tls_cert: str | None = None,
         tls_key: str | None = None,
+        workspace_root: str | Path | None = None,
     ) -> None:
         """Validate and store listener settings.
 
@@ -62,6 +68,8 @@ class ACPBridge(ABC):
             TLS certificate path.
         tls_key : str or None, optional
             TLS private key path.
+        workspace_root : str, Path, or None, optional
+            Host-side directory under which per-session workspaces are created.
         """
         try:
             address = ipaddress.ip_address(host)
@@ -91,6 +99,12 @@ class ACPBridge(ABC):
         self._ssl_context = ssl_context
         self._server: Server | None = None
         self._client_active = False
+        default_workspace_root = Path(__file__).resolve().parents[3] / "playground"
+        self._workspace_root = (
+            Path(workspace_root).expanduser().resolve()
+            if workspace_root is not None
+            else default_workspace_root
+        )
 
     @abstractmethod
     def agent_command(self) -> Sequence[str]:
@@ -241,6 +255,18 @@ class ACPBridge(ABC):
             message = json.loads(frame)
             if not isinstance(message, dict):
                 raise ValueError("ACP messages must be JSON objects")
+            if message.get("method") == "_dearpyharness/workspace/new":
+                self._workspace_root.mkdir(parents=True, exist_ok=True)
+                workspace_dir = self._workspace_root / f"session-{uuid.uuid4().hex}"
+                workspace_dir.mkdir()
+                _LOGGER.info("ACP session workspace: %s", workspace_dir)
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {"path": str(workspace_dir)},
+                }
+                await websocket.send(json.dumps(response, separators=(",", ":"), ensure_ascii=False))
+                continue
             encoded = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
             stdin.write((encoded + "\n").encode("utf-8"))
             await stdin.drain()
@@ -353,6 +379,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8765, help="TCP port to bind (default: 8765)")
     parser.add_argument("--tls-cert", help="TLS certificate file (required for non-loopback binds)")
     parser.add_argument("--tls-key", help="TLS private key file (required for non-loopback binds)")
+    parser.add_argument(
+        "--workspace-root",
+        type=Path,
+        help="Host-side parent directory for session workspaces (default: <repo>/playground)",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(levelname)s %(message)s")
     try:
@@ -363,6 +394,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             auth_token=os.environ.get("DEARPYHARNESS_BRIDGE_TOKEN"),
             tls_cert=args.tls_cert,
             tls_key=args.tls_key,
+            workspace_root=args.workspace_root,
         )
     except ValueError as exc:
         parser.error(str(exc))

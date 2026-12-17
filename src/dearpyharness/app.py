@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import queue
 import re
 import threading
@@ -379,7 +378,10 @@ class _ACPClientWorker:
             connection = connect_to_agent(self._client, transport)
             self._connection = connection
             initialized = await connection.initialize(protocol_version=PROTOCOL_VERSION)
-            session = await connection.new_session(cwd=os.getcwd())
+            workspace = await connection.ext_method("dearpyharness/workspace/new", {})
+            workspace_path = workspace["path"]
+            self._events.put(("workspace", workspace_path))
+            session = await connection.new_session(cwd=workspace_path)
             self._session_id = session.session_id
             self._events.put(
                 (
@@ -500,6 +502,11 @@ class HarnessGUI:
                 width=-1,
             )
             dpg.add_text("Disconnected", tag="connection_status")
+            dpg.add_text(
+                "Workspace: not connected",
+                tag="workspace_status_text",
+                wrap=840,
+            )
             with dpg.collapsing_header(label="Session capabilities", default_open=False):
                 dpg.add_text(
                     "Unknown",
@@ -598,6 +605,8 @@ class HarnessGUI:
                 dpg.set_value("connection_status", f"Connected · session {payload}")
                 self._append(f"Connected to ACP session {payload}\n\n")
                 focus_message = True
+            elif event == "workspace":
+                dpg.set_value("workspace_status_text", f"Workspace: {payload}")
             elif event == "session_capabilities":
                 dpg.set_value("session_capabilities_text", payload)
             elif event == "permission_request":
@@ -612,6 +621,8 @@ class HarnessGUI:
                 self._append(f"{payload}\n")
             elif event == "error":
                 dpg.set_value("connection_status", "Connection error")
+                if dpg.get_value("workspace_status_text") == "Workspace: requesting...":
+                    dpg.set_value("workspace_status_text", "Workspace: unavailable")
                 self._append(f"\n[Error] {payload}\n")
             elif event == "turn_finished":
                 if self._agent_turn_open:
@@ -750,6 +761,7 @@ class HarnessGUI:
             return
         self._connecting = True
         dpg.set_value("connection_status", "Connecting...")
+        dpg.set_value("workspace_status_text", "Workspace: requesting...")
         dpg.set_value("session_capabilities_text", "Unknown")
         self._update_controls()
         self._worker.connect(endpoint, token)
