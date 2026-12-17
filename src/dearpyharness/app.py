@@ -228,19 +228,22 @@ class HarnessGUI:
         self._connected = False
         self._sending = False
         self._agent_turn_open = False
+        self._transcript_wrap = 0
+        self._scroll_pending = False
 
     def build(self) -> None:
         """Create the chat interface widgets."""
-        with dpg.window(label="DearPyHarness", tag="main_window"):
+        with dpg.window(label="DearPyHarness", tag="main_window", width=900, height=680):
             dpg.add_text("ACP CHAT", bullet=True)
             dpg.add_separator()
+            dpg.add_text("ACP endpoint")
+            dpg.add_input_text(
+                label="",
+                tag="endpoint",
+                default_value=_DEFAULT_ENDPOINT,
+                width=-1,
+            )
             with dpg.group(horizontal=True):
-                dpg.add_input_text(
-                    label="ACP endpoint",
-                    tag="endpoint",
-                    default_value=_DEFAULT_ENDPOINT,
-                    width=520,
-                )
                 dpg.add_button(label="Connect", tag="connect_button", callback=self._on_connect)
                 dpg.add_button(
                     label="Disconnect",
@@ -248,40 +251,46 @@ class HarnessGUI:
                     callback=self._on_disconnect,
                     enabled=False,
                 )
+            dpg.add_text("Bearer token (optional)")
             dpg.add_input_text(
-                label="Bearer token (optional)",
+                label="",
                 tag="token",
                 password=True,
                 width=-1,
             )
             dpg.add_text("Disconnected", tag="connection_status")
-            dpg.add_input_text(
-                label="Conversation",
-                tag="transcript",
-                multiline=True,
-                readonly=True,
+            dpg.add_text("Conversation")
+            with dpg.child_window(
+                tag="transcript_panel",
                 width=-1,
-                height=430,
+                height=400,
+                border=True,
+                tracked=True,
+                track_offset=1.0,
+            ):
+                dpg.add_text("", tag="transcript_text", label="", wrap=800)
+            dpg.add_text("Message")
+            dpg.add_input_text(
+                label="",
+                tag="message_input",
+                hint="Type a message and press Enter",
+                on_enter=True,
+                callback=self._on_send,
+                width=-1,
+                enabled=False,
             )
             with dpg.group(horizontal=True):
-                dpg.add_input_text(
-                    label="Message",
-                    tag="message_input",
-                    hint="Type a message and press Enter",
-                    on_enter=True,
-                    callback=self._on_send,
-                    width=-1,
-                    enabled=False,
-                )
                 dpg.add_button(
                     label="Send",
                     tag="send_button",
                     callback=self._on_send,
                     enabled=False,
                 )
+                dpg.add_text("Press Enter to send")
 
     def process_events(self) -> None:
         """Apply worker events to the Dear PyGui widgets."""
+        focus_message = False
         while True:
             try:
                 event, payload = self._events.get_nowait()
@@ -293,6 +302,7 @@ class HarnessGUI:
                 self._connected = True
                 dpg.set_value("connection_status", f"Connected · session {payload}")
                 self._append(f"Connected to ACP session {payload}\n\n")
+                focus_message = True
             elif event == "agent_chunk":
                 if not self._agent_turn_open:
                     self._append("Agent: ")
@@ -306,6 +316,7 @@ class HarnessGUI:
                     self._append("\n")
                 self._agent_turn_open = False
                 self._sending = False
+                focus_message = True
             elif event == "disconnected":
                 if self._agent_turn_open:
                     self._append("\n")
@@ -316,6 +327,9 @@ class HarnessGUI:
                 dpg.set_value("connection_status", "Disconnected")
 
         self._update_controls()
+        self._update_transcript_wrap()
+        if focus_message and self._connected:
+            dpg.focus_item("message_input")
 
     def close(self) -> None:
         """Disconnect the ACP client and stop its worker."""
@@ -391,8 +405,27 @@ class HarnessGUI:
         text : str
             Text to append.
         """
-        current = dpg.get_value("transcript")
-        dpg.set_value("transcript", current + text)
+        current = dpg.get_value("transcript_text")
+        dpg.set_value("transcript_text", current + text)
+        self._update_transcript_wrap()
+        self._scroll_pending = True
+
+    def scroll_transcript_to_bottom(self) -> None:
+        """Scroll after transcript layout has updated for the current frame."""
+        if self._scroll_pending:
+            maximum = dpg.get_y_scroll_max("transcript_panel")
+            dpg.set_y_scroll("transcript_panel", maximum, when=dpg.mvSetScrollFlags_Both)
+            self._scroll_pending = False
+
+    def _update_transcript_wrap(self) -> None:
+        """Set transcript wrapping to the available panel width."""
+        width = dpg.get_item_rect_size("transcript_panel")[0]
+        if width <= 0:
+            return
+        wrap_width = max(120, int(width) - 24)
+        if wrap_width != self._transcript_wrap:
+            dpg.configure_item("transcript_text", wrap=wrap_width)
+            self._transcript_wrap = wrap_width
 
     def _update_controls(self) -> None:
         """Enable controls according to connection and prompt state."""
@@ -429,6 +462,7 @@ def main() -> int:
                 dpg.run_callbacks(callbacks)
             gui.process_events()
             dpg.render_dearpygui_frame()
+            gui.scroll_transcript_to_bottom()
     finally:
         if gui is not None:
             gui.close()
