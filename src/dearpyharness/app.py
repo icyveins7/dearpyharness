@@ -12,7 +12,13 @@ from typing import Any
 
 import dearpygui.dearpygui as dpg
 from acp import PROTOCOL_VERSION, Client, connect_to_agent
-from acp.schema import AgentCapabilities, AgentMessageChunk, TextContentBlock
+from acp.schema import (
+    AgentCapabilities,
+    AgentMessageChunk,
+    TextContentBlock,
+    ToolCallProgress,
+    ToolCallStart,
+)
 from acp.ws import create_websocket_stream
 
 _DEFAULT_ENDPOINT = "ws://127.0.0.1:8765/acp"
@@ -67,8 +73,33 @@ def _format_session_capabilities(agent_capabilities: AgentCapabilities | None) -
     return "\n".join(lines)
 
 
+def _format_tool_update(update: ToolCallStart | ToolCallProgress, title: str, label: str) -> str:
+    """Format a concise tool-call event for the transcript.
+
+    Parameters
+    ----------
+    update : ToolCallStart | ToolCallProgress
+        ACP tool-call update.
+    title : str
+        Human-readable tool-call title.
+    label : str
+        Event label to display.
+
+    Returns
+    -------
+    str
+        Formatted transcript line.
+    """
+    details = [title]
+    if update.kind is not None:
+        details.append(f"kind={update.kind}")
+    if update.status is not None:
+        details.append(f"status={update.status.replace('_', ' ')}")
+    return f"[{label}: {'; '.join(details)}]"
+
+
 class _HarnessClient(Client):
-    """Forward ACP agent text updates to the GUI event queue."""
+    """Forward ACP agent text and tool updates to the GUI event queue."""
 
     def __init__(self, events: queue.Queue[tuple[str, str]]) -> None:
         """Initialize the client update sink.
@@ -79,9 +110,10 @@ class _HarnessClient(Client):
             Thread-safe queue used to notify the GUI.
         """
         self._events = events
+        self._tool_calls: dict[str, tuple[str, str]] = {}
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
-        """Queue text chunks from the active ACP session.
+        """Queue text and tool-call updates from the active ACP session.
 
         Parameters
         ----------
@@ -96,6 +128,27 @@ class _HarnessClient(Client):
             text = getattr(update.content, "text", None)
             if text:
                 self._events.put(("agent_chunk", text))
+        elif isinstance(update, ToolCallStart):
+            line = _format_tool_update(update, update.title, "Tool call")
+            self._tool_calls[update.tool_call_id] = (update.title, line)
+            self._events.put(("tool_call", line))
+        elif isinstance(update, ToolCallProgress):
+            previous_title, previous_line = self._tool_calls.get(
+                update.tool_call_id, (update.name or update.tool_call_id, "")
+            )
+            title = (
+                update.title
+                or previous_title
+                or update.name
+                or update.tool_call_id
+            )
+            line = _format_tool_update(update, title, "Tool update")
+            if line != previous_line:
+                self._events.put(("tool_call_update", line))
+            if update.status in ("completed", "failed"):
+                self._tool_calls.pop(update.tool_call_id, None)
+            else:
+                self._tool_calls[update.tool_call_id] = (title, line)
 
 
 class _ACPClientWorker:
@@ -391,6 +444,8 @@ class HarnessGUI:
                     self._append("Agent: ")
                     self._agent_turn_open = True
                 self._append(payload)
+            elif event in ("tool_call", "tool_call_update"):
+                self._append(f"{payload}\n")
             elif event == "error":
                 dpg.set_value("connection_status", "Connection error")
                 self._append(f"\n[Error] {payload}\n")
