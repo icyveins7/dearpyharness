@@ -330,8 +330,6 @@ class HarnessGUI:
                 width=-1,
                 height=400,
                 border=True,
-                tracked=True,
-                track_offset=1.0,
             ):
                 dpg.add_input_text(
                     label="",
