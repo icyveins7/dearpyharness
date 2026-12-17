@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import queue
 import re
 import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
 import dearpygui.dearpygui as dpg
 from acp import PROTOCOL_VERSION, Client, connect_to_agent
 from acp.schema import (
+    AllowedOutcome,
     AgentCapabilities,
     AgentMessageChunk,
+    DeniedOutcome,
+    PermissionOption,
+    RequestPermissionResponse,
     TextContentBlock,
     ToolCallProgress,
     ToolCallStart,
+    ToolCallUpdate,
 )
 from acp.ws import create_websocket_stream
 
@@ -98,19 +105,45 @@ def _format_tool_update(update: ToolCallStart | ToolCallProgress, title: str, la
     return f"[{label}: {'; '.join(details)}]"
 
 
+def _extract_tool_command(tool_call: dict[str, Any]) -> str | None:
+    """Extract the executable command from ACP tool-call data."""
+    raw_input = tool_call.get("rawInput")
+    if isinstance(raw_input, dict) and isinstance(raw_input.get("command"), str):
+        return raw_input["command"]
+    if isinstance(raw_input, str):
+        return raw_input
+    metadata = tool_call.get("_meta", {})
+    if isinstance(metadata, dict) and isinstance(
+        metadata.get("cognition.ai/editableCommand"), str
+    ):
+        return metadata["cognition.ai/editableCommand"]
+    for item in tool_call.get("content") or []:
+        content = item.get("content", {})
+        if isinstance(content, dict):
+            if isinstance(content.get("text"), str):
+                return content["text"]
+            resource = content.get("resource", {})
+            if isinstance(resource, dict) and isinstance(resource.get("text"), str):
+                return resource["text"]
+    return None
+
+
 class _HarnessClient(Client):
     """Forward ACP agent text and tool updates to the GUI event queue."""
 
-    def __init__(self, events: queue.Queue[tuple[str, str]]) -> None:
+    def __init__(self, events: queue.Queue[tuple[str, Any]]) -> None:
         """Initialize the client update sink.
 
         Parameters
         ----------
-        events : queue.Queue[tuple[str, str]]
+        events : queue.Queue[tuple[str, Any]]
             Thread-safe queue used to notify the GUI.
         """
         self._events = events
-        self._tool_calls: dict[str, tuple[str, str]] = {}
+        self._tool_calls: dict[str, dict[str, Any]] = {}
+        self._tool_call_lines: dict[str, str] = {}
+        self._loop = asyncio.get_running_loop()
+        self._pending_permissions: dict[str, asyncio.Future[RequestPermissionResponse]] = {}
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
         """Queue text and tool-call updates from the active ACP session.
@@ -130,36 +163,119 @@ class _HarnessClient(Client):
                 self._events.put(("agent_chunk", text))
         elif isinstance(update, ToolCallStart):
             line = _format_tool_update(update, update.title, "Tool call")
-            self._tool_calls[update.tool_call_id] = (update.title, line)
+            details = update.model_dump(mode="json", by_alias=True, exclude_none=True)
+            details.pop("sessionUpdate", None)
+            self._tool_calls[update.tool_call_id] = details
+            self._tool_call_lines[update.tool_call_id] = line
             self._events.put(("tool_call", line))
         elif isinstance(update, ToolCallProgress):
-            previous_title, previous_line = self._tool_calls.get(
-                update.tool_call_id, (update.name or update.tool_call_id, "")
+            details = self._tool_calls.setdefault(
+                update.tool_call_id, {"toolCallId": update.tool_call_id}
             )
+            update_title = update.title
+            if update_title == update.tool_call_id:
+                update_title = None
             title = (
-                update.title
-                or previous_title
+                update_title
+                or details.get("title")
                 or update.name
+                or details.get("name")
                 or update.tool_call_id
             )
             line = _format_tool_update(update, title, "Tool update")
-            if line != previous_line:
+            if line != self._tool_call_lines.get(update.tool_call_id):
                 self._events.put(("tool_call_update", line))
+            updates = update.model_dump(mode="json", by_alias=True, exclude_none=True)
+            updates.pop("sessionUpdate", None)
+            if updates.get("title") == update.tool_call_id and details.get("title") not in (
+                None,
+                update.tool_call_id,
+            ):
+                updates.pop("title")
+            details.update(updates)
             if update.status in ("completed", "failed"):
                 self._tool_calls.pop(update.tool_call_id, None)
+                self._tool_call_lines.pop(update.tool_call_id, None)
             else:
-                self._tool_calls[update.tool_call_id] = (title, line)
+                self._tool_call_lines[update.tool_call_id] = line
+
+    async def request_permission(
+        self,
+        session_id: str,
+        tool_call: ToolCallUpdate,
+        options: list[PermissionOption],
+        **kwargs: Any,
+    ) -> RequestPermissionResponse:
+        """Ask the GUI user to choose an ACP permission option.
+
+        Parameters
+        ----------
+        session_id : str
+            ACP session requesting permission.
+        tool_call : ToolCallUpdate
+            Tool call requiring approval.
+        options : list[PermissionOption]
+            Choices provided by the agent.
+        **kwargs : Any
+            Additional ACP fields.
+
+        Returns
+        -------
+        RequestPermissionResponse
+            The user's selected option or cancellation.
+        """
+        request_id = uuid.uuid4().hex
+        future = self._loop.create_future()
+        self._pending_permissions[request_id] = future
+        tool_details = tool_call.model_dump(mode="json", by_alias=True, exclude_none=True)
+        start_details = self._tool_calls.get(tool_call.tool_call_id, {})
+        self._events.put(
+            (
+                "permission_request",
+                {
+                    "request_id": request_id,
+                    "tool_call": tool_details,
+                    "command": _extract_tool_command(tool_details)
+                    or _extract_tool_command(start_details),
+                    "options": [
+                        option.model_dump(mode="json", by_alias=True, exclude_none=True)
+                        for option in options
+                    ],
+                },
+            )
+        )
+        try:
+            return await future
+        finally:
+            self._pending_permissions.pop(request_id, None)
+
+    def resolve_permission(self, request_id: str, option_id: str | None) -> None:
+        """Resolve a pending ACP permission request on the worker loop."""
+        future = self._pending_permissions.get(request_id)
+        if future is None or future.done():
+            return
+        if option_id is None:
+            response = RequestPermissionResponse(outcome=DeniedOutcome())
+        else:
+            response = RequestPermissionResponse(outcome=AllowedOutcome(option_id=option_id))
+        future.set_result(response)
+
+    def cancel_pending_permissions(self) -> None:
+        """Cancel permission callbacks when the ACP connection closes."""
+        for future in self._pending_permissions.values():
+            if not future.done():
+                future.cancel()
 
 
 class _ACPClientWorker:
     """Own the asyncio ACP client on a background thread."""
 
-    def __init__(self, events: queue.Queue[tuple[str, str]]) -> None:
+    def __init__(self, events: queue.Queue[tuple[str, Any]]) -> None:
         """Start the worker event loop.
 
         Parameters
         ----------
-        events : queue.Queue[tuple[str, str]]
+        events : queue.Queue[tuple[str, Any]]
             Thread-safe queue used to notify the GUI.
         """
         self._events = events
@@ -168,6 +284,7 @@ class _ACPClientWorker:
         self._connect_task: asyncio.Task[Any] | None = None
         self._prompt_tasks: set[asyncio.Task[Any]] = set()
         self._connection: Any | None = None
+        self._client: _HarnessClient | None = None
         self._session_id: str | None = None
         self._ready = threading.Event()
         self._thread = threading.Thread(target=self._run_loop, name="ACP client", daemon=True)
@@ -203,6 +320,12 @@ class _ACPClientWorker:
         """
         if self._loop is not None:
             asyncio.run_coroutine_threadsafe(self._send_prompt(text), self._loop)
+
+    def respond_to_permission(self, request_id: str, option_id: str | None) -> None:
+        """Send a GUI permission decision to the ACP worker loop."""
+        client = self._client
+        if self._loop is not None and self._loop.is_running() and client is not None:
+            self._loop.call_soon_threadsafe(client.resolve_permission, request_id, option_id)
 
     def close(self) -> None:
         """Stop the ACP connection and worker thread."""
@@ -252,7 +375,8 @@ class _ACPClientWorker:
         try:
             headers = {"Authorization": f"Bearer {token}"} if token else None
             transport = await create_websocket_stream(endpoint, headers=headers)
-            connection = connect_to_agent(_HarnessClient(self._events), transport)
+            self._client = _HarnessClient(self._events)
+            connection = connect_to_agent(self._client, transport)
             self._connection = connection
             initialized = await connection.initialize(protocol_version=PROTOCOL_VERSION)
             session = await connection.new_session(cwd=os.getcwd())
@@ -270,7 +394,10 @@ class _ACPClientWorker:
         except Exception as exc:
             self._events.put(("error", f"Connection failed: {exc}"))
         finally:
+            if self._client is not None:
+                self._client.cancel_pending_permissions()
             self._connection = None
+            self._client = None
             self._session_id = None
             if connection is not None:
                 try:
@@ -332,12 +459,14 @@ class HarnessGUI:
 
     def __init__(self) -> None:
         """Initialize GUI state and the ACP worker."""
-        self._events: queue.Queue[tuple[str, str]] = queue.Queue()
+        self._events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._worker = _ACPClientWorker(self._events)
         self._connecting = False
         self._connected = False
         self._sending = False
         self._agent_turn_open = False
+        self._permission_queue: list[dict[str, Any]] = []
+        self._active_permission_request: dict[str, Any] | None = None
         self._transcript_raw = ""
         self._transcript_wrap = 0
         self._transcript_dirty = True
@@ -422,6 +551,38 @@ class HarnessGUI:
                 )
                 dpg.add_text("Enter sends; Ctrl+Enter adds a line")
 
+        with dpg.window(
+            label="Tool permission",
+            tag="permission_dialog",
+            modal=True,
+            show=False,
+            no_close=True,
+            no_resize=True,
+            width=560,
+            height=400,
+        ):
+            dpg.add_text("Review the command the agent wants to run:")
+            with dpg.child_window(
+                tag="permission_details_panel",
+                width=-1,
+                height=170,
+                border=True,
+            ):
+                dpg.add_text("", tag="permission_details_text", wrap=520)
+            dpg.add_text("Choose an option:")
+            with dpg.child_window(
+                tag="permission_options_panel",
+                width=-1,
+                height=120,
+                border=False,
+            ):
+                dpg.add_group(tag="permission_options")
+            dpg.add_button(
+                label="Cancel request",
+                tag="permission_cancel_button",
+                callback=self._on_permission_cancel,
+            )
+
     def process_events(self) -> None:
         """Apply worker events to the Dear PyGui widgets."""
         focus_message = False
@@ -439,6 +600,9 @@ class HarnessGUI:
                 focus_message = True
             elif event == "session_capabilities":
                 dpg.set_value("session_capabilities_text", payload)
+            elif event == "permission_request":
+                self._permission_queue.append(payload)
+                self._show_next_permission_request()
             elif event == "agent_chunk":
                 if not self._agent_turn_open:
                     self._append("Agent: ")
@@ -464,11 +628,104 @@ class HarnessGUI:
                 self._agent_turn_open = False
                 dpg.set_value("connection_status", "Disconnected")
                 dpg.set_value("session_capabilities_text", "Unknown")
+                self._clear_permission_requests()
 
         self._update_controls()
         self._update_transcript_wrap()
         if focus_message and self._connected:
             dpg.focus_item("message_input")
+
+    def _show_next_permission_request(self) -> None:
+        """Show the next queued tool permission request."""
+        if self._active_permission_request is not None or not self._permission_queue:
+            return
+
+        request = self._permission_queue.pop(0)
+        self._active_permission_request = request
+        command = request.get("command")
+        if command:
+            details = f"Command:\n{command}"
+        else:
+            details = "Command not provided; exact ACP tool call:\n"
+            details += json.dumps(request["tool_call"], indent=2, ensure_ascii=False)
+        dpg.set_value("permission_details_text", details)
+
+        dpg.delete_item("permission_options", children_only=True)
+        request_id = request["request_id"]
+        for index, option in enumerate(request["options"]):
+            option_id = option["optionId"]
+            label = option.get("name") or option_id
+            if option.get("kind"):
+                label = f"{label} ({option['kind'].replace('_', ' ')})"
+            tag = f"permission_option_{request_id}_{index}"
+            dpg.add_button(
+                label=label,
+                tag=tag,
+                parent="permission_options",
+                width=-1,
+                callback=self._on_permission_option,
+                user_data=(request_id, option_id),
+            )
+
+        dpg.configure_item("permission_dialog", show=True)
+        dpg.focus_item("permission_dialog")
+
+    def _finish_permission_request(self, request_id: str, option_id: str | None) -> None:
+        """Send the user's choice and display the next queued request.
+
+        Parameters
+        ----------
+        request_id : str
+            GUI-side identifier for the permission request.
+        option_id : str | None
+            Selected option ID, or ``None`` when the user cancels.
+        """
+        request = self._active_permission_request
+        if request is None or request["request_id"] != request_id:
+            return
+        self._worker.respond_to_permission(request_id, option_id)
+        self._active_permission_request = None
+        dpg.configure_item("permission_dialog", show=False)
+        dpg.delete_item("permission_options", children_only=True)
+        self._show_next_permission_request()
+
+    def _on_permission_option(self, sender: Any, app_data: Any, user_data: Any) -> None:
+        """Return the selected ACP permission option.
+
+        Parameters
+        ----------
+        sender : Any
+            Dear PyGui sender identifier.
+        app_data : Any
+            Dear PyGui callback value.
+        user_data : Any
+            Request ID and selected option ID.
+        """
+        request_id, option_id = user_data
+        self._finish_permission_request(request_id, option_id)
+
+    def _on_permission_cancel(self, sender: Any, app_data: Any, user_data: Any) -> None:
+        """Cancel the active ACP permission request.
+
+        Parameters
+        ----------
+        sender : Any
+            Dear PyGui sender identifier.
+        app_data : Any
+            Dear PyGui callback value.
+        user_data : Any
+            Optional callback data.
+        """
+        request = self._active_permission_request
+        if request is not None:
+            self._finish_permission_request(request["request_id"], None)
+
+    def _clear_permission_requests(self) -> None:
+        """Clear permission dialogs after disconnect."""
+        self._permission_queue.clear()
+        self._active_permission_request = None
+        dpg.configure_item("permission_dialog", show=False)
+        dpg.delete_item("permission_options", children_only=True)
 
     def close(self) -> None:
         """Disconnect the ACP client and stop its worker."""
