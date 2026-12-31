@@ -948,7 +948,7 @@ class HarnessGUI:
 
     def build(self) -> None:
         """Create the chat interface widgets."""
-        with dpg.window(label="DearPyHarness", tag="main_window", width=900, height=680):
+        with dpg.window(label="DearPyHarness", tag="main_window"):
             dpg.add_text("HARNESS CHAT", bullet=True)
             dpg.add_separator()
             dpg.add_text("Connection mode")
@@ -1034,7 +1034,7 @@ class HarnessGUI:
             with dpg.child_window(
                 tag="transcript_panel",
                 width=-1,
-                height=400,
+                height=-156,
                 border=True,
             ):
                 dpg.add_input_text(
@@ -1043,7 +1043,7 @@ class HarnessGUI:
                     multiline=True,
                     readonly=True,
                     width=-1,
-                    height=400,
+                    height=200,
                 )
             with dpg.theme() as transcript_theme:
                 with dpg.theme_component(dpg.mvInputText):
@@ -1584,10 +1584,11 @@ class HarnessGUI:
         dpg.set_value("transcript_text", wrapped)
         line_height = dpg.get_text_size("Ag", font="app_font")[1]
         line_count = wrapped.count("\n") + 1
+        panel_height = int(dpg.get_item_rect_size("transcript_panel")[1])
         # Keep the input taller than its text so the parent owns vertical scrolling.
         dpg.configure_item(
             "transcript_text",
-            height=max(400, int(line_height * line_count + 40)),
+            height=max(120, panel_height, int(line_height * line_count + 40)),
         )
         self._transcript_wrap = wrap_width
         self._transcript_dirty = False
@@ -1687,6 +1688,7 @@ def main() -> int:
         gui = HarnessGUI()
         gui.build()
         dpg.create_viewport(title="DearPyHarness", width=960, height=720)
+        dpg.set_primary_window("main_window", True)
         dpg.setup_dearpygui()
         dpg.show_viewport()
         while dpg.is_dearpygui_running():
