@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
 import hmac
 import ipaddress
 import json
@@ -23,7 +25,14 @@ from websockets.exceptions import ConnectionClosed
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+_MAX_WORKSPACE_FILE_BYTES = 10 * 1024 * 1024
 _ACP_PATH = "/acp"
+_WORKSPACE_METHODS = {
+    "_dearpyharness/workspace/new",
+    "_dearpyharness/workspace/list",
+    "_dearpyharness/workspace/upload",
+    "_dearpyharness/workspace/delete",
+}
 
 
 class ACPBridge(ABC):
@@ -105,6 +114,7 @@ class ACPBridge(ABC):
             if workspace_root is not None
             else default_workspace_root
         )
+        self._workspaces: dict[str, Path] = {}
 
     @abstractmethod
     def agent_command(self) -> Sequence[str]:
@@ -255,21 +265,103 @@ class ACPBridge(ABC):
             message = json.loads(frame)
             if not isinstance(message, dict):
                 raise ValueError("ACP messages must be JSON objects")
-            if message.get("method") == "_dearpyharness/workspace/new":
-                self._workspace_root.mkdir(parents=True, exist_ok=True)
-                workspace_dir = self._workspace_root / f"session-{uuid.uuid4().hex}"
-                workspace_dir.mkdir()
-                _LOGGER.info("ACP session workspace: %s", workspace_dir)
-                response = {
-                    "jsonrpc": "2.0",
-                    "id": message["id"],
-                    "result": {"path": str(workspace_dir)},
-                }
+            method = message.get("method")
+            if isinstance(method, str) and method in _WORKSPACE_METHODS:
+                response = {"jsonrpc": "2.0", "id": message.get("id")}
+                try:
+                    response["result"] = self._handle_workspace_request(method, message.get("params"))
+                except (ValueError, OSError, binascii.Error) as exc:
+                    response["error"] = {"code": -32000, "message": str(exc)}
                 await websocket.send(json.dumps(response, separators=(",", ":"), ensure_ascii=False))
                 continue
             encoded = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
             stdin.write((encoded + "\n").encode("utf-8"))
             await stdin.drain()
+
+    def _handle_workspace_request(self, method: str, params: Any) -> dict[str, Any]:
+        """Handle a bridge-specific workspace operation.
+
+        Parameters
+        ----------
+        method : str
+            Workspace extension method.
+        params : Any
+            JSON-RPC parameters.
+
+        Returns
+        -------
+        dict[str, Any]
+            Result returned to the GUI.
+        """
+        if not isinstance(params, dict):
+            params = {}
+
+        if method == "_dearpyharness/workspace/new":
+            self._workspace_root.mkdir(parents=True, exist_ok=True)
+            workspace_id = uuid.uuid4().hex
+            workspace_dir = self._workspace_root / f"session-{workspace_id}"
+            workspace_dir.mkdir()
+            self._workspaces[workspace_id] = workspace_dir
+            _LOGGER.info("ACP session workspace: %s", workspace_dir)
+            return {
+                "workspace_id": workspace_id,
+                "path": str(workspace_dir),
+                "max_upload_bytes": _MAX_WORKSPACE_FILE_BYTES,
+            }
+
+        workspace_id = params.get("workspace_id")
+        workspace_dir = self._workspaces.get(workspace_id) if isinstance(workspace_id, str) else None
+        if workspace_dir is None:
+            raise ValueError("Unknown workspace")
+
+        if method == "_dearpyharness/workspace/list":
+            files = [
+                {"name": path.name, "size": path.stat().st_size}
+                for path in sorted(workspace_dir.iterdir(), key=lambda item: item.name.casefold())
+                if not path.is_symlink() and path.is_file()
+            ]
+            return {"files": files}
+
+        name = params.get("name")
+        if (
+            not isinstance(name, str)
+            or not name
+            or name in {".", ".."}
+            or "/" in name
+            or "\\" in name
+            or ":" in name
+            or "\x00" in name
+            or any(ord(character) < 32 for character in name)
+        ):
+            raise ValueError("File name must be a simple name without directory separators")
+        file_path = workspace_dir / name
+
+        if method == "_dearpyharness/workspace/upload":
+            encoded_data = params.get("data")
+            if not isinstance(encoded_data, str):
+                raise ValueError("Upload data must be base64 text")
+            if len(encoded_data) > 4 * ((_MAX_WORKSPACE_FILE_BYTES + 2) // 3):
+                raise ValueError(f"File exceeds {_MAX_WORKSPACE_FILE_BYTES} byte upload limit")
+            try:
+                data = base64.b64decode(encoded_data, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError("Upload data must be valid base64") from exc
+            if len(data) > _MAX_WORKSPACE_FILE_BYTES:
+                raise ValueError(f"File exceeds {_MAX_WORKSPACE_FILE_BYTES} byte upload limit")
+            try:
+                with file_path.open("xb") as destination:
+                    destination.write(data)
+            except FileExistsError as exc:
+                raise ValueError(f"A workspace file named {name!r} already exists") from exc
+            return {"name": name, "size": len(data)}
+
+        if method == "_dearpyharness/workspace/delete":
+            if file_path.is_symlink() or not file_path.is_file():
+                raise ValueError(f"No workspace file named {name!r}")
+            file_path.unlink()
+            return {"name": name}
+
+        raise ValueError("Unsupported workspace operation")
 
     async def _agent_to_client(
         self,
