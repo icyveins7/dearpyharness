@@ -1,8 +1,9 @@
-"""Minimal Dear PyGui client for an ACP WebSocket endpoint."""
+"""Minimal Dear PyGui client for ACP WebSocket and OpenAI-compatible endpoints."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import queue
 import re
@@ -26,8 +27,12 @@ from acp.schema import (
     ToolCallUpdate,
 )
 from acp.ws import create_websocket_stream
+from openai import AsyncOpenAI
 
+_MODE_ACP = "ACP"
+_MODE_OPENAI = "OpenAI-compatible"
 _DEFAULT_ENDPOINT = "ws://127.0.0.1:8765/acp"
+_DEFAULT_OPENAI_ENDPOINT = "http://127.0.0.1:11434/v1"
 _FONT_PATH = Path(__file__).parent / "assets" / "fonts" / "NotoSans-Regular.ttf"
 
 
@@ -285,6 +290,8 @@ class _ACPClientWorker:
         self._connection: Any | None = None
         self._client: _HarnessClient | None = None
         self._session_id: str | None = None
+        self._workspace_id: str | None = None
+        self._workspace_max_upload_bytes = 0
         self._ready = threading.Event()
         self._thread = threading.Thread(target=self._run_loop, name="ACP client", daemon=True)
         self._thread.start()
@@ -319,6 +326,28 @@ class _ACPClientWorker:
         """
         if self._loop is not None:
             asyncio.run_coroutine_threadsafe(self._send_prompt(text), self._loop)
+
+    def upload_workspace_file(self, file_path: str) -> None:
+        """Upload a local file into the active workspace.
+
+        Parameters
+        ----------
+        file_path : str
+            Local path selected by the user.
+        """
+        if self._loop is not None:
+            asyncio.run_coroutine_threadsafe(self._upload_workspace_file(file_path), self._loop)
+
+    def delete_workspace_file(self, name: str) -> None:
+        """Delete a file from the active workspace.
+
+        Parameters
+        ----------
+        name : str
+            Workspace file name.
+        """
+        if self._loop is not None:
+            asyncio.run_coroutine_threadsafe(self._delete_workspace_file(name), self._loop)
 
     def respond_to_permission(self, request_id: str, option_id: str | None) -> None:
         """Send a GUI permission decision to the ACP worker loop."""
@@ -379,10 +408,29 @@ class _ACPClientWorker:
             self._connection = connection
             initialized = await connection.initialize(protocol_version=PROTOCOL_VERSION)
             workspace = await connection.ext_method("dearpyharness/workspace/new", {})
+            required_workspace_fields = ("path", "workspace_id", "max_upload_bytes")
+            if not isinstance(workspace, dict) or not all(
+                field in workspace for field in required_workspace_fields
+            ):
+                raise RuntimeError(
+                    "The bridge is outdated: workspace/new must return path, workspace_id, "
+                    "and max_upload_bytes. Restart it using the current DearPyHarness code."
+                )
             workspace_path = workspace["path"]
-            self._events.put(("workspace", workspace_path))
+            self._workspace_id = workspace["workspace_id"]
+            self._workspace_max_upload_bytes = workspace["max_upload_bytes"]
+            self._events.put(
+                (
+                    "workspace",
+                    {
+                        "path": workspace_path,
+                        "max_upload_bytes": self._workspace_max_upload_bytes,
+                    },
+                )
+            )
             session = await connection.new_session(cwd=workspace_path)
             self._session_id = session.session_id
+            await self._refresh_workspace_files()
             self._events.put(
                 (
                     "session_capabilities",
@@ -401,6 +449,8 @@ class _ACPClientWorker:
             self._connection = None
             self._client = None
             self._session_id = None
+            self._workspace_id = None
+            self._workspace_max_upload_bytes = 0
             if connection is not None:
                 try:
                     await connection.close()
@@ -410,6 +460,78 @@ class _ACPClientWorker:
                 await transport.close()
             self._events.put(("disconnected", ""))
             self._connect_task = None
+
+    async def _refresh_workspace_files(self) -> None:
+        """Fetch the active workspace file list and queue it for the GUI."""
+        if self._connection is None or self._workspace_id is None:
+            raise RuntimeError("Not connected to a workspace")
+        response = await self._connection.ext_method(
+            "dearpyharness/workspace/list",
+            {"workspace_id": self._workspace_id},
+        )
+        self._events.put(("workspace_files", response["files"]))
+
+    async def _upload_workspace_file(self, file_path: str) -> None:
+        """Read and upload a local file into the active workspace.
+
+        Parameters
+        ----------
+        file_path : str
+            Local path selected by the user.
+        """
+        try:
+            if self._connection is None or self._workspace_id is None:
+                raise RuntimeError("Not connected to a workspace")
+            source = Path(file_path)
+            if source.stat().st_size > self._workspace_max_upload_bytes:
+                raise ValueError(
+                    f"File exceeds the {self._workspace_max_upload_bytes}-byte upload limit"
+                )
+            data = await asyncio.to_thread(source.read_bytes)
+            if len(data) > self._workspace_max_upload_bytes:
+                raise ValueError(
+                    f"File exceeds the {self._workspace_max_upload_bytes}-byte upload limit"
+                )
+            await self._connection.ext_method(
+                "dearpyharness/workspace/upload",
+                {
+                    "workspace_id": self._workspace_id,
+                    "name": source.name,
+                    "data": base64.b64encode(data).decode("ascii"),
+                },
+            )
+            await self._refresh_workspace_files()
+            self._events.put(("workspace_file_status", f"Uploaded {source.name}"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._events.put(("workspace_file_error", str(exc)))
+        finally:
+            self._events.put(("workspace_file_done", ""))
+
+    async def _delete_workspace_file(self, name: str) -> None:
+        """Delete a file from the active workspace.
+
+        Parameters
+        ----------
+        name : str
+            Workspace file name.
+        """
+        try:
+            if self._connection is None or self._workspace_id is None:
+                raise RuntimeError("Not connected to a workspace")
+            await self._connection.ext_method(
+                "dearpyharness/workspace/delete",
+                {"workspace_id": self._workspace_id, "name": name},
+            )
+            await self._refresh_workspace_files()
+            self._events.put(("workspace_file_status", f"Removed {name}"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._events.put(("workspace_file_error", str(exc)))
+        finally:
+            self._events.put(("workspace_file_done", ""))
 
     async def _send_prompt(self, text: str) -> None:
         """Send a prompt and report when the turn completes.
@@ -430,6 +552,10 @@ class _ACPClientWorker:
                 session_id=self._session_id,
                 prompt=[TextContentBlock(text=text)],
             )
+            try:
+                await self._refresh_workspace_files()
+            except Exception as exc:
+                self._events.put(("workspace_file_error", f"Refresh failed: {exc}"))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -456,17 +582,209 @@ class _ACPClientWorker:
                 await asyncio.gather(task, return_exceptions=True)
 
 
+class _OpenAIClientWorker:
+    """Own the asyncio OpenAI-compatible client on a background thread."""
+
+    def __init__(self, events: queue.Queue[tuple[str, Any]]) -> None:
+        """Start the worker event loop.
+
+        Parameters
+        ----------
+        events : queue.Queue[tuple[str, Any]]
+            Thread-safe queue used to notify the GUI.
+        """
+        self._events = events
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._disconnect_event: asyncio.Event | None = None
+        self._connect_task: asyncio.Task[Any] | None = None
+        self._prompt_tasks: set[asyncio.Task[Any]] = set()
+        self._client: AsyncOpenAI | None = None
+        self._model = ""
+        self._messages: list[dict[str, str]] = []
+        self._ready = threading.Event()
+        self._thread = threading.Thread(target=self._run_loop, name="OpenAI client", daemon=True)
+        self._thread.start()
+        if not self._ready.wait(timeout=5):
+            raise RuntimeError("OpenAI client event loop did not start")
+
+    def connect(self, endpoint: str, token: str, model: str) -> None:
+        """Connect to an OpenAI-compatible base URL.
+
+        Parameters
+        ----------
+        endpoint : str
+            OpenAI-compatible base URL.
+        token : str
+            Optional API key for the endpoint.
+        model : str
+            Model identifier sent in chat completion requests.
+        """
+        if self._loop is not None:
+            asyncio.run_coroutine_threadsafe(self._connect(endpoint, token, model), self._loop)
+
+    def disconnect(self) -> None:
+        """Request disconnect from the active OpenAI session."""
+        if self._loop is not None and self._disconnect_event is not None:
+            self._loop.call_soon_threadsafe(self._disconnect_event.set)
+
+    def send_prompt(self, text: str) -> None:
+        """Send a text prompt to the active OpenAI chat session.
+
+        Parameters
+        ----------
+        text : str
+            User message to send.
+        """
+        if self._loop is not None:
+            asyncio.run_coroutine_threadsafe(self._send_prompt(text), self._loop)
+
+    def close(self) -> None:
+        """Stop the OpenAI client and worker thread."""
+        if self._loop is None or not self._loop.is_running():
+            return
+        shutdown = asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop)
+        try:
+            shutdown.result(timeout=8)
+        except TimeoutError:
+            shutdown.cancel()
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(timeout=5)
+
+    def _run_loop(self) -> None:
+        """Run the worker's asyncio event loop."""
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+        asyncio.set_event_loop(loop)
+        self._disconnect_event = asyncio.Event()
+        self._ready.set()
+        loop.run_forever()
+
+        pending = asyncio.all_tasks(loop)
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        loop.close()
+
+    async def _connect(self, endpoint: str, token: str, model: str) -> None:
+        """Create an OpenAI client and hold the session until disconnect.
+
+        Parameters
+        ----------
+        endpoint : str
+            OpenAI-compatible base URL.
+        token : str
+            Optional API key for the endpoint.
+        model : str
+            Model identifier sent in chat completion requests.
+        """
+        self._connect_task = asyncio.current_task()
+        if self._disconnect_event is None:
+            self._events.put(("error", "OpenAI worker is not ready"))
+            return
+        self._disconnect_event.clear()
+        client: AsyncOpenAI | None = None
+        try:
+            client = AsyncOpenAI(base_url=endpoint, api_key=token or "no-key")
+            self._client = client
+            self._model = model
+            self._messages = []
+            self._events.put(("connected", f"OpenAI ({model})"))
+            await self._disconnect_event.wait()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._events.put(("error", f"Connection failed: {exc}"))
+        finally:
+            for task in tuple(self._prompt_tasks):
+                task.cancel()
+            if self._prompt_tasks:
+                await asyncio.gather(*self._prompt_tasks, return_exceptions=True)
+            self._client = None
+            self._model = ""
+            self._messages = []
+            if client is not None:
+                try:
+                    await client.close()
+                except Exception as exc:
+                    self._events.put(("error", f"Disconnect failed: {exc}"))
+            self._events.put(("disconnected", ""))
+            self._connect_task = None
+
+    async def _send_prompt(self, text: str) -> None:
+        """Stream a chat completion response for the given prompt.
+
+        Parameters
+        ----------
+        text : str
+            User message to send.
+        """
+        task = asyncio.current_task()
+        if task is not None:
+            self._prompt_tasks.add(task)
+        try:
+            if self._client is None or not self._model:
+                self._events.put(("error", "Not connected"))
+                return
+            request_messages = [*self._messages, {"role": "user", "content": text}]
+            stream = await self._client.chat.completions.create(
+                model=self._model,
+                messages=request_messages,  # type: ignore[arg-type]
+                stream=True,
+            )
+            reply_parts: list[str] = []
+            async for chunk in stream:
+                if not chunk.choices:
+                    continue
+                content = chunk.choices[0].delta.content
+                if content:
+                    reply_parts.append(content)
+                    self._events.put(("agent_chunk", content))
+            self._messages = [
+                *request_messages,
+                {"role": "assistant", "content": "".join(reply_parts)},
+            ]
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._events.put(("error", f"Prompt failed: {exc}"))
+        finally:
+            if task is not None:
+                self._prompt_tasks.discard(task)
+            self._events.put(("turn_finished", ""))
+
+    async def _shutdown(self) -> None:
+        """Cancel active prompts and close the active OpenAI client."""
+        for task in tuple(self._prompt_tasks):
+            task.cancel()
+        if self._prompt_tasks:
+            await asyncio.gather(*self._prompt_tasks, return_exceptions=True)
+        if self._disconnect_event is not None:
+            self._disconnect_event.set()
+        task = self._connect_task
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=5)
+            except TimeoutError:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
 class HarnessGUI:
-    """Build and run the Dear PyGui ACP chat window."""
+    """Build and run the Dear PyGui chat window."""
 
     def __init__(self) -> None:
-        """Initialize GUI state and the ACP worker."""
+        """Initialize GUI state and the backend workers."""
         self._events: queue.Queue[tuple[str, Any]] = queue.Queue()
-        self._worker = _ACPClientWorker(self._events)
+        self._acp_worker = _ACPClientWorker(self._events)
+        self._openai_worker = _OpenAIClientWorker(self._events)
+        self._mode = _MODE_ACP
         self._connecting = False
         self._connected = False
         self._sending = False
         self._agent_turn_open = False
+        self._workspace_file_busy = False
+        self._workspace_file_remove_tags: list[str] = []
         self._permission_queue: list[dict[str, Any]] = []
         self._active_permission_request: dict[str, Any] | None = None
         self._transcript_raw = ""
@@ -474,18 +792,44 @@ class HarnessGUI:
         self._transcript_dirty = True
         self._scroll_pending = False
 
+    def _active_worker(self) -> _ACPClientWorker | _OpenAIClientWorker:
+        """Return the worker for the currently selected connection mode.
+
+        Returns
+        -------
+        _ACPClientWorker | _OpenAIClientWorker
+            Active backend worker instance.
+        """
+        return self._acp_worker if self._mode == _MODE_ACP else self._openai_worker
+
     def build(self) -> None:
         """Create the chat interface widgets."""
         with dpg.window(label="DearPyHarness", tag="main_window", width=900, height=680):
-            dpg.add_text("ACP CHAT", bullet=True)
+            dpg.add_text("HARNESS CHAT", bullet=True)
             dpg.add_separator()
-            dpg.add_text("ACP endpoint")
+            dpg.add_text("Connection mode")
+            dpg.add_radio_button(
+                items=[_MODE_ACP, _MODE_OPENAI],
+                tag="connection_mode",
+                default_value=_MODE_ACP,
+                horizontal=True,
+                callback=self._on_mode_change,
+            )
+            dpg.add_text("ACP endpoint", tag="endpoint_label")
             dpg.add_input_text(
                 label="",
                 tag="endpoint",
                 default_value=_DEFAULT_ENDPOINT,
                 width=-1,
             )
+            with dpg.group(tag="model_group", show=False):
+                dpg.add_text("Model")
+                dpg.add_input_text(
+                    label="",
+                    tag="model",
+                    hint="e.g. gpt-4o-mini, llama3.2",
+                    width=-1,
+                )
             with dpg.group(horizontal=True):
                 dpg.add_button(label="Connect", tag="connect_button", callback=self._on_connect)
                 dpg.add_button(
@@ -494,7 +838,7 @@ class HarnessGUI:
                     callback=self._on_disconnect,
                     enabled=False,
                 )
-            dpg.add_text("Bearer token (optional)")
+            dpg.add_text("Bearer token (optional)", tag="token_label")
             dpg.add_input_text(
                 label="",
                 tag="token",
@@ -502,17 +846,41 @@ class HarnessGUI:
                 width=-1,
             )
             dpg.add_text("Disconnected", tag="connection_status")
-            dpg.add_text(
-                "Workspace: not connected",
-                tag="workspace_status_text",
-                wrap=840,
-            )
-            with dpg.collapsing_header(label="Session capabilities", default_open=False):
+            with dpg.group(tag="acp_panels_group"):
                 dpg.add_text(
-                    "Unknown",
-                    tag="session_capabilities_text",
+                    "Workspace: not connected",
+                    tag="workspace_status_text",
                     wrap=840,
                 )
+                with dpg.collapsing_header(label="Workspace Files", default_open=False):
+                    dpg.add_text(
+                        "Files uploaded here are available to the agent in this session.",
+                        wrap=840,
+                    )
+                    with dpg.group(horizontal=True):
+                        dpg.add_button(
+                            label="Upload file",
+                            tag="workspace_upload_button",
+                            callback=self._on_workspace_upload,
+                            enabled=False,
+                        )
+                        dpg.add_text(
+                            "Connect to manage workspace files",
+                            tag="workspace_file_status",
+                        )
+                    with dpg.child_window(
+                        tag="workspace_files_panel",
+                        width=-1,
+                        height=130,
+                        border=True,
+                    ):
+                        dpg.add_text("No files uploaded", tag="workspace_files_empty")
+                with dpg.collapsing_header(label="Session capabilities", default_open=False):
+                    dpg.add_text(
+                        "Unknown",
+                        tag="session_capabilities_text",
+                        wrap=840,
+                    )
             dpg.add_text("Conversation")
             with dpg.child_window(
                 tag="transcript_panel",
@@ -558,6 +926,18 @@ class HarnessGUI:
                 )
                 dpg.add_text("Enter sends; Ctrl+Enter adds a line")
 
+        with dpg.file_dialog(
+            label="Upload workspace file",
+            tag="workspace_file_dialog",
+            width=700,
+            height=400,
+            show=False,
+            modal=True,
+            default_filename="",
+            callback=self._on_workspace_file_selected,
+        ):
+            dpg.add_file_extension(".*")
+
         with dpg.window(
             label="Tool permission",
             tag="permission_dialog",
@@ -602,11 +982,28 @@ class HarnessGUI:
             if event == "connected":
                 self._connecting = False
                 self._connected = True
-                dpg.set_value("connection_status", f"Connected · session {payload}")
-                self._append(f"Connected to ACP session {payload}\n\n")
+                if self._mode == _MODE_ACP:
+                    dpg.set_value("connection_status", f"Connected · session {payload}")
+                    self._append(f"Connected to ACP session {payload}\n\n")
+                else:
+                    dpg.set_value("connection_status", f"Connected · {payload}")
+                    self._append(f"Connected to {payload}\n\n")
                 focus_message = True
             elif event == "workspace":
-                dpg.set_value("workspace_status_text", f"Workspace: {payload}")
+                dpg.set_value("workspace_status_text", f"Workspace: {payload['path']}")
+                limit_mib = payload["max_upload_bytes"] / (1024 * 1024)
+                dpg.set_value(
+                    "workspace_file_status",
+                    f"Upload limit: {limit_mib:g} MiB per file",
+                )
+            elif event == "workspace_files":
+                self._render_workspace_files(payload)
+            elif event == "workspace_file_status":
+                dpg.set_value("workspace_file_status", payload)
+            elif event == "workspace_file_error":
+                dpg.set_value("workspace_file_status", f"File operation failed: {payload}")
+            elif event == "workspace_file_done":
+                self._workspace_file_busy = False
             elif event == "session_capabilities":
                 dpg.set_value("session_capabilities_text", payload)
             elif event == "permission_request":
@@ -636,6 +1033,7 @@ class HarnessGUI:
                 self._connecting = False
                 self._connected = False
                 self._sending = False
+                self._workspace_file_busy = False
                 self._agent_turn_open = False
                 dpg.set_value("connection_status", "Disconnected")
                 dpg.set_value("session_capabilities_text", "Unknown")
@@ -645,6 +1043,35 @@ class HarnessGUI:
         self._update_transcript_wrap()
         if focus_message and self._connected:
             dpg.focus_item("message_input")
+
+    def _render_workspace_files(self, files: list[dict[str, Any]]) -> None:
+        """Render the files currently stored in the active workspace.
+
+        Parameters
+        ----------
+        files : list[dict[str, Any]]
+            File names and byte sizes returned by the bridge.
+        """
+        dpg.delete_item("workspace_files_panel", children_only=True)
+        self._workspace_file_remove_tags.clear()
+        if not files:
+            dpg.add_text("No files uploaded", parent="workspace_files_panel")
+            return
+
+        for file_info in files:
+            name = file_info["name"]
+            size = file_info["size"]
+            row = dpg.add_group(horizontal=True, parent="workspace_files_panel")
+            dpg.add_text(f"{name} ({size} bytes)", parent=row)
+            tag = f"workspace_file_remove_{uuid.uuid4().hex}"
+            dpg.add_button(
+                label="Remove",
+                tag=tag,
+                parent=row,
+                callback=self._on_workspace_remove_file,
+                user_data=name,
+            )
+            self._workspace_file_remove_tags.append(tag)
 
     def _show_next_permission_request(self) -> None:
         """Show the next queued tool permission request."""
@@ -694,7 +1121,7 @@ class HarnessGUI:
         request = self._active_permission_request
         if request is None or request["request_id"] != request_id:
             return
-        self._worker.respond_to_permission(request_id, option_id)
+        self._acp_worker.respond_to_permission(request_id, option_id)
         self._active_permission_request = None
         dpg.configure_item("permission_dialog", show=False)
         dpg.delete_item("permission_options", children_only=True)
@@ -739,11 +1166,48 @@ class HarnessGUI:
         dpg.delete_item("permission_options", children_only=True)
 
     def close(self) -> None:
-        """Disconnect the ACP client and stop its worker."""
-        self._worker.close()
+        """Disconnect active clients and stop their workers."""
+        self._acp_worker.close()
+        self._openai_worker.close()
+
+    def _on_mode_change(self, sender: Any, app_data: Any, user_data: Any) -> None:
+        """Switch between ACP and OpenAI-compatible connection settings.
+
+        Parameters
+        ----------
+        sender : Any
+            Dear PyGui sender identifier.
+        app_data : Any
+            Dear PyGui callback value.
+        user_data : Any
+            Optional callback data.
+        """
+        if self._connecting or self._connected:
+            dpg.set_value("connection_mode", self._mode)
+            return
+        mode = dpg.get_value("connection_mode")
+        if mode not in (_MODE_ACP, _MODE_OPENAI):
+            return
+        self._mode = mode
+        endpoint = dpg.get_value("endpoint").strip()
+        if mode == _MODE_OPENAI:
+            dpg.set_value("endpoint_label", "OpenAI base URL")
+            dpg.set_value("token_label", "API key (optional)")
+            if not endpoint or endpoint == _DEFAULT_ENDPOINT:
+                dpg.set_value("endpoint", _DEFAULT_OPENAI_ENDPOINT)
+            dpg.configure_item("model_group", show=True)
+            dpg.configure_item("acp_panels_group", show=False)
+        else:
+            dpg.set_value("endpoint_label", "ACP endpoint")
+            dpg.set_value("token_label", "Bearer token (optional)")
+            if not endpoint or endpoint == _DEFAULT_OPENAI_ENDPOINT:
+                dpg.set_value("endpoint", _DEFAULT_ENDPOINT)
+            dpg.configure_item("model_group", show=False)
+            dpg.configure_item("acp_panels_group", show=True)
+        dpg.set_value("connection_status", "Disconnected")
 
     def _on_connect(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Start connecting to the entered ACP endpoint.
+        """Start connecting to the entered ACP or OpenAI-compatible endpoint.
 
         Parameters
         ----------
@@ -757,17 +1221,33 @@ class HarnessGUI:
         endpoint = dpg.get_value("endpoint").strip()
         token = dpg.get_value("token").strip()
         if not endpoint:
-            dpg.set_value("connection_status", "Enter an ACP WebSocket URL")
+            message = (
+                "Enter an ACP WebSocket URL"
+                if self._mode == _MODE_ACP
+                else "Enter an OpenAI base URL"
+            )
+            dpg.set_value("connection_status", message)
             return
+        if self._mode == _MODE_OPENAI:
+            model = dpg.get_value("model").strip()
+            if not model:
+                dpg.set_value("connection_status", "Enter a model name")
+                return
+            self._connecting = True
+            dpg.set_value("connection_status", "Connecting...")
+            self._update_controls()
+            self._openai_worker.connect(endpoint, token, model)
+            return
+
         self._connecting = True
         dpg.set_value("connection_status", "Connecting...")
         dpg.set_value("workspace_status_text", "Workspace: requesting...")
         dpg.set_value("session_capabilities_text", "Unknown")
         self._update_controls()
-        self._worker.connect(endpoint, token)
+        self._acp_worker.connect(endpoint, token)
 
     def _on_disconnect(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Request disconnection from the ACP endpoint.
+        """Request disconnection from the active endpoint.
 
         Parameters
         ----------
@@ -780,7 +1260,96 @@ class HarnessGUI:
         """
         if self._connecting or self._connected:
             dpg.set_value("connection_status", "Disconnecting...")
-            self._worker.disconnect()
+            self._active_worker().disconnect()
+
+    def _on_workspace_upload(self, sender: Any, app_data: Any, user_data: Any) -> None:
+        """Open the local file picker for workspace uploads.
+
+        Parameters
+        ----------
+        sender : Any
+            Dear PyGui sender identifier.
+        app_data : Any
+            Dear PyGui callback value.
+        user_data : Any
+            Optional callback data.
+        """
+        if (
+            self._mode == _MODE_ACP
+            and self._connected
+            and not self._sending
+            and not self._workspace_file_busy
+        ):
+            dpg.configure_item("workspace_file_dialog", show=True)
+
+    def _on_workspace_file_selected(self, sender: Any, app_data: Any, user_data: Any) -> None:
+        """Upload the selected local file to the active workspace.
+
+        Parameters
+        ----------
+        sender : Any
+            Dear PyGui sender identifier.
+        app_data : Any
+            File dialog selection data.
+        user_data : Any
+            Optional callback data.
+        """
+        dialog_info = dpg.get_file_dialog_info(sender)
+        data_sources = [data for data in (app_data, dialog_info) if isinstance(data, dict)]
+        candidates: list[str] = []
+        for data in data_sources:
+            file_path = data.get("file_path_name")
+            if isinstance(file_path, str):
+                candidates.append(file_path)
+            for key in ("file_path_names", "selections"):
+                selections = data.get(key)
+                if isinstance(selections, dict):
+                    candidates.extend(
+                        path for path in selections.values() if isinstance(path, str)
+                    )
+            current_path = data.get("current_path")
+            file_name = data.get("file_name")
+            if isinstance(current_path, str) and isinstance(file_name, str) and file_name:
+                candidates.append(str(Path(current_path) / file_name))
+        file_path = next((path for path in candidates if Path(path).is_file()), None)
+        if not file_path:
+            dpg.set_value("workspace_file_status", "No valid file selected")
+            return
+        if (
+            self._mode != _MODE_ACP
+            or not self._connected
+            or self._sending
+            or self._workspace_file_busy
+        ):
+            return
+        self._workspace_file_busy = True
+        dpg.set_value("workspace_file_status", f"Uploading {Path(file_path).name}...")
+        self._update_controls()
+        self._acp_worker.upload_workspace_file(file_path)
+
+    def _on_workspace_remove_file(self, sender: Any, app_data: Any, user_data: Any) -> None:
+        """Remove a selected file from the active workspace.
+
+        Parameters
+        ----------
+        sender : Any
+            Dear PyGui sender identifier.
+        app_data : Any
+            Dear PyGui callback value.
+        user_data : Any
+            Workspace file name.
+        """
+        if (
+            self._mode != _MODE_ACP
+            or not self._connected
+            or self._sending
+            or self._workspace_file_busy
+        ):
+            return
+        self._workspace_file_busy = True
+        dpg.set_value("workspace_file_status", f"Removing {user_data}...")
+        self._update_controls()
+        self._acp_worker.delete_workspace_file(user_data)
 
     def _on_send(self, sender: Any, app_data: Any, user_data: Any) -> None:
         """Send the entered chat message.
@@ -794,7 +1363,7 @@ class HarnessGUI:
         user_data : Any
             Optional callback data.
         """
-        if not self._connected or self._sending:
+        if not self._connected or self._sending or self._workspace_file_busy:
             return
         text = dpg.get_value("message_input")
         if not text.strip():
@@ -804,7 +1373,7 @@ class HarnessGUI:
         dpg.set_value("message_input", "")
         self._append(f"You: {text}\n\nAgent: ")
         self._update_controls()
-        self._worker.send_prompt(text)
+        self._active_worker().send_prompt(text)
 
     def _append(self, text: str) -> None:
         """Append text to the raw transcript buffer.
@@ -898,13 +1467,24 @@ class HarnessGUI:
     def _update_controls(self) -> None:
         """Enable controls according to connection and prompt state."""
         active = self._connecting or self._connected
-        can_send = self._connected and not self._sending
+        can_send = self._connected and not self._sending and not self._workspace_file_busy
+        can_manage_files = (
+            self._mode == _MODE_ACP
+            and self._connected
+            and not self._sending
+            and not self._workspace_file_busy
+        )
+        dpg.configure_item("connection_mode", enabled=not active)
         dpg.configure_item("connect_button", enabled=not active)
         dpg.configure_item("disconnect_button", enabled=active)
         dpg.configure_item("endpoint", enabled=not active)
+        dpg.configure_item("model", enabled=not active)
         dpg.configure_item("token", enabled=not active)
         dpg.configure_item("message_input", enabled=can_send)
         dpg.configure_item("send_button", enabled=can_send)
+        dpg.configure_item("workspace_upload_button", enabled=can_manage_files)
+        for tag in self._workspace_file_remove_tags:
+            dpg.configure_item(tag, enabled=can_manage_files)
 
 
 def main() -> int:
