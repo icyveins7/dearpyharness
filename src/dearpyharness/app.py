@@ -1,4 +1,4 @@
-"""Minimal Dear PyGui client for ACP WebSocket and OpenAI-compatible endpoints."""
+"""Minimal imgui-bundle client for ACP WebSocket and OpenAI-compatible endpoints."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-import dearpygui.dearpygui as dpg
 from acp import PROTOCOL_VERSION, Client, connect_to_agent
 from acp.schema import (
     AllowedOutcome,
@@ -31,6 +30,8 @@ from acp.schema import (
     ToolCallUpdate,
 )
 from acp.ws import create_websocket_stream
+from imgui_bundle import hello_imgui, imgui, imgui_md, immapp
+from imgui_bundle import portable_file_dialogs as pfd
 from openai import AsyncOpenAI
 
 from dearpyharness.conversation import ConversationPane
@@ -39,7 +40,6 @@ _MODE_ACP = "ACP"
 _MODE_OPENAI = "OpenAI-compatible"
 _DEFAULT_ENDPOINT = "ws://127.0.0.1:8765/acp"
 _DEFAULT_OPENAI_ENDPOINT = "http://127.0.0.1:11434/v1"
-_FONT_PATH = Path(__file__).parent / "assets" / "fonts" / "NotoSans-Regular.ttf"
 
 
 def _format_session_capabilities(agent_capabilities: AgentCapabilities | None) -> str:
@@ -1079,7 +1079,7 @@ class _OpenAIClientWorker:
 
 
 class HarnessGUI:
-    """Build and run the Dear PyGui chat window."""
+    """Build and run the Dear ImGui chat window."""
 
     def __init__(self) -> None:
         """Initialize GUI state and the backend workers."""
@@ -1095,6 +1095,19 @@ class HarnessGUI:
             _MODE_ACP: "",
             _MODE_OPENAI: "",
         }
+        self._endpoint_text = _DEFAULT_ENDPOINT
+        self._token_text = ""
+        self._model_text = ""
+        self._message_text = ""
+        self._connection_status = "Disconnected"
+        self._acp_model_text = "Model: not connected"
+        self._workspace_status_text = "Workspace: not connected"
+        self._workspace_file_status = "Connect to manage workspace files"
+        self._workspace_files: list[dict[str, Any]] = []
+        self._session_capabilities_text = "Unknown"
+        self._openai_model_status = ""
+        self._openai_models: list[str] = []
+        self._openai_model_idx = -1
         self._connecting = False
         self._connected = False
         self._sending = False
@@ -1103,14 +1116,20 @@ class HarnessGUI:
         self._acp_model_busy = False
         self._acp_model_config_id: str | None = None
         self._acp_model_label: str | None = None
+        self._acp_model_labels: list[str] = []
+        self._acp_model_idx = -1
         self._acp_model_by_label: dict[str, str] = {}
         self._acp_thought_config_id: str | None = None
         self._acp_thought_label: str | None = None
+        self._acp_thought_labels: list[str] = []
+        self._acp_thought_idx = -1
         self._acp_thought_by_label: dict[str, str] = {}
         self._openai_models_busy = False
-        self._workspace_file_remove_tags: list[str] = []
         self._permission_queue: list[dict[str, Any]] = []
         self._active_permission_request: dict[str, Any] | None = None
+        self._open_permission_modal = False
+        self._focus_message = False
+        self._file_dialog: pfd.open_file | None = None
         self._conversation = ConversationPane()
 
     def _active_worker(self) -> _ACPClientWorker | _OpenAIClientWorker:
@@ -1123,189 +1142,8 @@ class HarnessGUI:
         """
         return self._acp_worker if self._mode == _MODE_ACP else self._openai_worker
 
-    def build(self) -> None:
-        """Create the chat interface widgets."""
-        with dpg.window(label="DearPyHarness", tag="main_window", width=900, height=680):
-            dpg.add_text("HARNESS CHAT", bullet=True)
-            dpg.add_separator()
-            dpg.add_text("Connection mode")
-            dpg.add_radio_button(
-                items=[_MODE_ACP, _MODE_OPENAI],
-                tag="connection_mode",
-                default_value=_MODE_ACP,
-                horizontal=True,
-                callback=self._on_mode_change,
-            )
-            dpg.add_text("ACP endpoint", tag="endpoint_label")
-            dpg.add_input_text(
-                label="",
-                tag="endpoint",
-                default_value=_DEFAULT_ENDPOINT,
-                width=-1,
-            )
-            with dpg.group(tag="model_group", show=False):
-                dpg.add_text("Model")
-                with dpg.group(horizontal=True):
-                    dpg.add_input_text(
-                        label="",
-                        tag="model",
-                        hint="e.g. gpt-4o-mini, llama3.2",
-                        width=-130,
-                    )
-                    dpg.add_button(
-                        label="Fetch models",
-                        tag="fetch_models_button",
-                        callback=self._on_fetch_openai_models,
-                    )
-                dpg.add_text("", tag="openai_model_status", show=False, wrap=840)
-                dpg.add_combo(
-                    items=[],
-                    tag="openai_model_combo",
-                    width=-1,
-                    show=False,
-                    callback=self._on_openai_model_picked,
-                )
-            with dpg.group(horizontal=True):
-                dpg.add_button(label="Connect", tag="connect_button", callback=self._on_connect)
-                dpg.add_button(
-                    label="Disconnect",
-                    tag="disconnect_button",
-                    callback=self._on_disconnect,
-                    enabled=False,
-                )
-            dpg.add_text("Bearer token (optional)", tag="token_label")
-            dpg.add_input_text(
-                label="",
-                tag="token",
-                password=True,
-                width=-1,
-            )
-            dpg.add_text("Disconnected", tag="connection_status")
-            with dpg.group(tag="acp_panels_group"):
-                dpg.add_text(
-                    "Model: not connected",
-                    tag="acp_model_text",
-                    wrap=840,
-                )
-                with dpg.group(tag="acp_model_row", horizontal=True, show=False):
-                    dpg.add_combo(
-                        items=[],
-                        tag="acp_model_combo",
-                        width=-170,
-                        show=False,
-                        callback=self._on_acp_model_selected,
-                    )
-                    dpg.add_combo(
-                        items=[],
-                        tag="acp_thought_combo",
-                        width=160,
-                        show=False,
-                        callback=self._on_acp_thought_selected,
-                    )
-                dpg.add_text(
-                    "Workspace: not connected",
-                    tag="workspace_status_text",
-                    wrap=840,
-                )
-                with dpg.collapsing_header(label="Workspace Files", default_open=False):
-                    dpg.add_text(
-                        "Files uploaded here are available to the agent in this session.",
-                        wrap=840,
-                    )
-                    with dpg.group(horizontal=True):
-                        dpg.add_button(
-                            label="Upload file",
-                            tag="workspace_upload_button",
-                            callback=self._on_workspace_upload,
-                            enabled=False,
-                        )
-                        dpg.add_text(
-                            "Connect to manage workspace files",
-                            tag="workspace_file_status",
-                        )
-                    with dpg.child_window(
-                        tag="workspace_files_panel",
-                        width=-1,
-                        height=130,
-                        border=True,
-                    ):
-                        dpg.add_text("No files uploaded", tag="workspace_files_empty")
-                with dpg.collapsing_header(label="Session capabilities", default_open=False):
-                    dpg.add_text(
-                        "Unknown",
-                        tag="session_capabilities_text",
-                        wrap=840,
-                    )
-            dpg.add_text("Conversation")
-            self._conversation.build(height=-156)
-            dpg.add_text("Message")
-            dpg.add_input_text(
-                label="",
-                tag="message_input",
-                multiline=True,
-                height=92,
-                on_enter=True,
-                ctrl_enter_for_new_line=True,
-                callback=self._on_send,
-                width=-1,
-                enabled=False,
-            )
-            with dpg.group(horizontal=True):
-                dpg.add_button(
-                    label="Send",
-                    tag="send_button",
-                    callback=self._on_send,
-                    enabled=False,
-                )
-                dpg.add_text("Enter sends; Ctrl+Enter adds a line")
-
-        with dpg.file_dialog(
-            label="Upload workspace file",
-            tag="workspace_file_dialog",
-            width=700,
-            height=400,
-            show=False,
-            modal=True,
-            default_filename="",
-            callback=self._on_workspace_file_selected,
-        ):
-            dpg.add_file_extension(".*")
-
-        with dpg.window(
-            label="Tool permission",
-            tag="permission_dialog",
-            modal=True,
-            show=False,
-            no_close=True,
-            no_resize=True,
-            width=560,
-            height=400,
-        ):
-            dpg.add_text("Review the command the agent wants to run:")
-            with dpg.child_window(
-                tag="permission_details_panel",
-                width=-1,
-                height=170,
-                border=True,
-            ):
-                dpg.add_text("", tag="permission_details_text", wrap=520)
-            dpg.add_text("Choose an option:")
-            with dpg.child_window(
-                tag="permission_options_panel",
-                width=-1,
-                height=120,
-                border=False,
-            ):
-                dpg.add_group(tag="permission_options")
-            dpg.add_button(
-                label="Cancel request",
-                tag="permission_cancel_button",
-                callback=self._on_permission_cancel,
-            )
-
     def process_events(self) -> None:
-        """Apply worker events to the Dear PyGui widgets."""
-        focus_message = False
+        """Apply worker events to GUI state."""
         while True:
             try:
                 event, payload = self._events.get_nowait()
@@ -1316,29 +1154,26 @@ class HarnessGUI:
                 self._connecting = False
                 self._connected = True
                 if self._mode == _MODE_ACP:
-                    dpg.set_value("connection_status", f"Connected · session {payload}")
+                    self._connection_status = f"Connected · session {payload}"
                     self._conversation.start_message("system", f"Connected to ACP session {payload}")
                 else:
-                    dpg.set_value("connection_status", f"Connected · {payload}")
+                    self._connection_status = f"Connected · {payload}"
                     self._conversation.start_message("system", f"Connected to {payload}")
-                focus_message = True
+                self._focus_message = True
             elif event == "workspace":
-                dpg.set_value("workspace_status_text", f"Workspace: {payload['path']}")
+                self._workspace_status_text = f"Workspace: {payload['path']}"
                 limit_mib = payload["max_upload_bytes"] / (1024 * 1024)
-                dpg.set_value(
-                    "workspace_file_status",
-                    f"Upload limit: {limit_mib:g} MiB per file",
-                )
+                self._workspace_file_status = f"Upload limit: {limit_mib:g} MiB per file"
             elif event == "workspace_files":
-                self._render_workspace_files(payload)
+                self._workspace_files = list(payload)
             elif event == "workspace_file_status":
-                dpg.set_value("workspace_file_status", payload)
+                self._workspace_file_status = payload
             elif event == "workspace_file_error":
-                dpg.set_value("workspace_file_status", f"File operation failed: {payload}")
+                self._workspace_file_status = f"File operation failed: {payload}"
             elif event == "workspace_file_done":
                 self._workspace_file_busy = False
             elif event == "session_capabilities":
-                dpg.set_value("session_capabilities_text", payload)
+                self._session_capabilities_text = payload
             elif event == "acp_model":
                 self._acp_model_label = payload
                 self._refresh_acp_model_text()
@@ -1348,43 +1183,45 @@ class HarnessGUI:
                 self._acp_model_by_label = {
                     label: value for value, label in payload["options"]
                 }
-                labels = [label for _, label in payload["options"]]
-                dpg.configure_item("acp_model_combo", items=labels, show=bool(labels))
-                if payload["current_label"] in self._acp_model_by_label:
-                    dpg.set_value("acp_model_combo", payload["current_label"])
+                self._acp_model_labels = [label for _, label in payload["options"]]
+                self._acp_model_idx = (
+                    self._acp_model_labels.index(payload["current_label"])
+                    if payload["current_label"] in self._acp_model_labels
+                    else -1
+                )
                 self._refresh_acp_model_text()
-                self._sync_acp_model_row()
             elif event == "acp_thought_options":
                 self._acp_thought_config_id = payload["config_id"]
                 self._acp_thought_label = payload["current_label"]
                 self._acp_thought_by_label = {
                     label: value for value, label in payload["options"]
                 }
-                labels = [label for _, label in payload["options"]]
-                dpg.configure_item("acp_thought_combo", items=labels, show=bool(labels))
-                if payload["current_label"] in self._acp_thought_by_label:
-                    dpg.set_value("acp_thought_combo", payload["current_label"])
+                self._acp_thought_labels = [label for _, label in payload["options"]]
+                self._acp_thought_idx = (
+                    self._acp_thought_labels.index(payload["current_label"])
+                    if payload["current_label"] in self._acp_thought_labels
+                    else -1
+                )
                 self._refresh_acp_model_text()
-                self._sync_acp_model_row()
             elif event == "acp_model_done":
                 self._acp_model_busy = False
             elif event == "openai_models":
-                if payload:
-                    dpg.configure_item("openai_model_combo", items=payload, show=True)
-                    current_model = dpg.get_value("model").strip()
-                    if not current_model:
-                        dpg.set_value("model", payload[0])
-                        dpg.set_value("openai_model_combo", payload[0])
-                    elif current_model in payload:
-                        dpg.set_value("openai_model_combo", current_model)
-                    dpg.set_value("openai_model_status", f"Found {len(payload)} model(s)")
+                self._openai_models = list(payload)
+                if self._openai_models:
+                    current = self._model_text.strip()
+                    if not current:
+                        self._model_text = self._openai_models[0]
+                        self._openai_model_idx = 0
+                    elif current in self._openai_models:
+                        self._openai_model_idx = self._openai_models.index(current)
+                    else:
+                        self._openai_model_idx = -1
+                    self._openai_model_status = f"Found {len(self._openai_models)} model(s)"
                 else:
-                    dpg.configure_item("openai_model_combo", items=[], show=False)
-                    dpg.set_value("openai_model_status", "No models returned by endpoint")
-                dpg.configure_item("openai_model_status", show=True)
+                    self._openai_model_idx = -1
+                    self._openai_model_status = "No models returned by endpoint"
             elif event == "openai_models_error":
-                dpg.set_value("openai_model_status", f"Could not fetch models: {payload}")
-                dpg.configure_item("openai_model_status", show=True)
+                self._openai_model_status = f"Could not fetch models: {payload}"
             elif event == "openai_models_done":
                 self._openai_models_busy = False
             elif event == "permission_request":
@@ -1404,17 +1241,17 @@ class HarnessGUI:
             elif event == "error":
                 self._active_box_role = None
                 self._conversation.finish_active()
-                dpg.set_value("connection_status", "Connection error")
-                if dpg.get_value("acp_model_text") == "Model: requesting...":
-                    dpg.set_value("acp_model_text", "Model: unavailable")
-                if dpg.get_value("workspace_status_text") == "Workspace: requesting...":
-                    dpg.set_value("workspace_status_text", "Workspace: unavailable")
+                self._connection_status = "Connection error"
+                if self._acp_model_text == "Model: requesting...":
+                    self._acp_model_text = "Model: unavailable"
+                if self._workspace_status_text == "Workspace: requesting...":
+                    self._workspace_status_text = "Workspace: unavailable"
                 self._conversation.start_message("system", f"[Error] {payload}")
             elif event == "turn_finished":
                 self._active_box_role = None
                 self._conversation.finish_active()
                 self._sending = False
-                focus_message = True
+                self._focus_message = True
             elif event == "disconnected":
                 self._connecting = False
                 self._connected = False
@@ -1423,88 +1260,248 @@ class HarnessGUI:
                 self._acp_model_busy = False
                 self._acp_model_config_id = None
                 self._acp_model_label = None
+                self._acp_model_labels.clear()
+                self._acp_model_idx = -1
                 self._acp_model_by_label.clear()
                 self._acp_thought_config_id = None
                 self._acp_thought_label = None
+                self._acp_thought_labels.clear()
+                self._acp_thought_idx = -1
                 self._acp_thought_by_label.clear()
                 self._active_box_role = None
                 self._conversation.finish_active()
-                dpg.set_value("connection_status", "Disconnected")
-                dpg.set_value("acp_model_text", "Model: not connected")
-                dpg.configure_item("acp_model_combo", items=[], show=False)
-                dpg.configure_item("acp_thought_combo", items=[], show=False)
-                dpg.configure_item("acp_model_row", show=False)
-                dpg.set_value("session_capabilities_text", "Unknown")
+                self._connection_status = "Disconnected"
+                self._acp_model_text = "Model: not connected"
+                self._session_capabilities_text = "Unknown"
+                self._workspace_files.clear()
                 self._clear_permission_requests()
 
-        self._update_controls()
-        self._conversation.update()
-        if focus_message and self._connected:
-            dpg.focus_item("message_input")
+    def render(self) -> None:
+        """Render one ImGui frame of the harness window."""
+        self.process_events()
+        self._poll_file_dialog()
 
-    def _render_workspace_files(self, files: list[dict[str, Any]]) -> None:
-        """Render the files currently stored in the active workspace.
+        active = self._connecting or self._connected
+        can_send = self._connected and not self._sending and not self._workspace_file_busy
+        can_manage_files = can_send and self._mode == _MODE_ACP
+        can_switch_acp_model = (
+            self._mode == _MODE_ACP
+            and self._connected
+            and not self._sending
+            and not self._acp_model_busy
+        )
 
-        Parameters
-        ----------
-        files : list[dict[str, Any]]
-            File names and byte sizes returned by the bridge.
-        """
-        dpg.delete_item("workspace_files_panel", children_only=True)
-        self._workspace_file_remove_tags.clear()
-        if not files:
-            dpg.add_text("No files uploaded", parent="workspace_files_panel")
-            return
+        imgui.set_next_window_size((900, 680), imgui.Cond_.first_use_ever)
+        opened, _ = imgui.begin("DearPyHarness")
+        if opened:
+            imgui.bullet_text("HARNESS CHAT")
+            imgui.separator()
 
-        for file_info in files:
-            name = file_info["name"]
-            size = file_info["size"]
-            row = dpg.add_group(horizontal=True, parent="workspace_files_panel")
-            dpg.add_text(f"{name} ({size} bytes)", parent=row)
-            tag = f"workspace_file_remove_{uuid.uuid4().hex}"
-            dpg.add_button(
-                label="Remove",
-                tag=tag,
-                parent=row,
-                callback=self._on_workspace_remove_file,
-                user_data=name,
+            imgui.text("Connection mode")
+            imgui.begin_disabled(active)
+            for mode in (_MODE_ACP, _MODE_OPENAI):
+                if imgui.radio_button(mode, self._mode == mode) and mode != self._mode:
+                    self._switch_mode(mode)
+                if mode == _MODE_ACP:
+                    imgui.same_line()
+
+            endpoint_label = "ACP endpoint" if self._mode == _MODE_ACP else "OpenAI base URL"
+            imgui.text(endpoint_label)
+            imgui.set_next_item_width(-1)
+            _, self._endpoint_text = imgui.input_text("##endpoint", self._endpoint_text)
+
+            if self._mode == _MODE_OPENAI:
+                imgui.text("Model")
+                imgui.set_next_item_width(-120)
+                _, self._model_text = imgui.input_text_with_hint(
+                    "##model",
+                    "e.g. gpt-4o-mini, llama3.2",
+                    self._model_text,
+                )
+                imgui.same_line()
+                imgui.begin_disabled(self._openai_models_busy)
+                if imgui.button("Fetch models"):
+                    self._on_fetch_openai_models()
+                imgui.end_disabled()
+                if self._openai_model_status:
+                    imgui.text_wrapped(self._openai_model_status)
+                if self._openai_models:
+                    imgui.set_next_item_width(-1)
+                    changed, new_idx = imgui.combo(
+                        "##openai_models",
+                        self._openai_model_idx,
+                        self._openai_models,
+                    )
+                    if changed and 0 <= new_idx < len(self._openai_models):
+                        self._openai_model_idx = new_idx
+                        self._model_text = self._openai_models[new_idx]
+            imgui.end_disabled()
+
+            imgui.begin_disabled(active)
+            if imgui.button("Connect"):
+                self._on_connect()
+            imgui.end_disabled()
+            imgui.same_line()
+            imgui.begin_disabled(not active)
+            if imgui.button("Disconnect"):
+                self._on_disconnect()
+            imgui.end_disabled()
+
+            token_label = (
+                "Bearer token (optional)" if self._mode == _MODE_ACP else "API key (optional)"
             )
-            self._workspace_file_remove_tags.append(tag)
+            imgui.text(token_label)
+            imgui.begin_disabled(active)
+            imgui.set_next_item_width(-1)
+            _, self._token_text = imgui.input_text(
+                "##token",
+                self._token_text,
+                imgui.InputTextFlags_.password,
+            )
+            imgui.end_disabled()
 
-    def _show_next_permission_request(self) -> None:
-        """Show the next queued tool permission request."""
-        if self._active_permission_request is not None or not self._permission_queue:
+            imgui.text(self._connection_status)
+
+            if self._mode == _MODE_ACP:
+                imgui.text_wrapped(self._acp_model_text)
+                has_model = bool(self._acp_model_labels)
+                has_thought = bool(self._acp_thought_labels)
+                if has_model or has_thought:
+                    imgui.begin_disabled(not can_switch_acp_model)
+                    if has_model:
+                        imgui.set_next_item_width(-170 if has_thought else -1)
+                        changed, new_idx = imgui.combo(
+                            "##acp_model_combo",
+                            self._acp_model_idx,
+                            self._acp_model_labels,
+                        )
+                        if changed and 0 <= new_idx < len(self._acp_model_labels):
+                            self._acp_model_idx = new_idx
+                            self._on_acp_model_selected(self._acp_model_labels[new_idx])
+                    if has_thought:
+                        if has_model:
+                            imgui.same_line()
+                        imgui.set_next_item_width(160)
+                        changed, new_idx = imgui.combo(
+                            "##acp_thought_combo",
+                            self._acp_thought_idx,
+                            self._acp_thought_labels,
+                        )
+                        if changed and 0 <= new_idx < len(self._acp_thought_labels):
+                            self._acp_thought_idx = new_idx
+                            self._on_acp_thought_selected(self._acp_thought_labels[new_idx])
+                    imgui.end_disabled()
+
+                imgui.text_wrapped(self._workspace_status_text)
+                if imgui.collapsing_header("Workspace Files"):
+                    imgui.text_wrapped(
+                        "Files uploaded here are available to the agent in this session."
+                    )
+                    imgui.begin_disabled(not can_manage_files)
+                    if imgui.button("Upload file"):
+                        self._on_workspace_upload()
+                    imgui.end_disabled()
+                    imgui.same_line()
+                    imgui.text_wrapped(self._workspace_file_status)
+                    if imgui.begin_child("##workspace_files", (-1, 115), imgui.ChildFlags_.borders):
+                        if not self._workspace_files:
+                            imgui.text_disabled("No files uploaded")
+                        else:
+                            for file_info in self._workspace_files:
+                                name = file_info["name"]
+                                size = file_info["size"]
+                                imgui.text(f"{name} ({size} bytes)")
+                                imgui.same_line()
+                                imgui.begin_disabled(not can_manage_files)
+                                if imgui.button(f"Remove##{name}"):
+                                    self._on_workspace_remove_file(name)
+                                imgui.end_disabled()
+                    imgui.end_child()
+
+                if imgui.collapsing_header("Session capabilities"):
+                    imgui.text_wrapped(self._session_capabilities_text)
+
+            imgui.text("Conversation")
+            avail_height = imgui.get_content_region_avail().y
+            conv_height = max(140.0, avail_height - 148.0)
+            self._conversation.render(height=conv_height)
+
+            imgui.text("Message")
+            imgui.begin_disabled(not can_send)
+            msg_flags = (
+                imgui.InputTextFlags_.enter_returns_true
+                | imgui.InputTextFlags_.ctrl_enter_for_new_line
+                | imgui.InputTextFlags_.word_wrap
+            )
+            if self._focus_message and self._connected:
+                imgui.set_keyboard_focus_here()
+                self._focus_message = False
+            submitted, self._message_text = imgui.input_text_multiline(
+                "##message_input",
+                self._message_text,
+                (-1, 92),
+                msg_flags,
+            )
+            send_clicked = imgui.button("Send")
+            imgui.end_disabled()
+            imgui.same_line()
+            imgui.text_disabled("Enter sends; Ctrl+Enter adds a line")
+            if (submitted or send_clicked) and can_send:
+                self._on_send()
+
+        imgui.end()
+        self._render_permission_modal()
+
+    def _render_permission_modal(self) -> None:
+        """Render the modal tool permission prompt when active."""
+        if self._open_permission_modal:
+            imgui.open_popup("Tool permission")
+            self._open_permission_modal = False
+
+        modal_flags = imgui.WindowFlags_.always_auto_resize | imgui.WindowFlags_.no_collapse
+        opened, _ = imgui.begin_popup_modal("Tool permission", None, modal_flags)
+        if not opened:
+            return
+        request = self._active_permission_request
+        if request is None:
+            imgui.close_current_popup()
+            imgui.end_popup()
             return
 
-        request = self._permission_queue.pop(0)
-        self._active_permission_request = request
+        imgui.text("Review the command the agent wants to run:")
         command = request.get("command")
         if command:
             details = f"Command:\n{command}"
         else:
             details = "Command not provided; exact ACP tool call:\n"
             details += json.dumps(request["tool_call"], indent=2, ensure_ascii=False)
-        dpg.set_value("permission_details_text", details)
+        if imgui.begin_child("##permission_details", (520, 170), imgui.ChildFlags_.borders):
+            imgui.text_wrapped(details)
+        imgui.end_child()
 
-        dpg.delete_item("permission_options", children_only=True)
-        request_id = request["request_id"]
+        imgui.text("Choose an option:")
         for index, option in enumerate(request["options"]):
             option_id = option["optionId"]
             label = option.get("name") or option_id
             if option.get("kind"):
                 label = f"{label} ({option['kind'].replace('_', ' ')})"
-            tag = f"permission_option_{request_id}_{index}"
-            dpg.add_button(
-                label=label,
-                tag=tag,
-                parent="permission_options",
-                width=-1,
-                callback=self._on_permission_option,
-                user_data=(request_id, option_id),
-            )
+            if imgui.button(f"{label}##perm_{index}", (-1, 0)):
+                self._finish_permission_request(request["request_id"], option_id)
+                imgui.close_current_popup()
+                imgui.end_popup()
+                return
 
-        dpg.configure_item("permission_dialog", show=True)
-        dpg.focus_item("permission_dialog")
+        if imgui.button("Cancel request"):
+            self._finish_permission_request(request["request_id"], None)
+            imgui.close_current_popup()
+        imgui.end_popup()
+
+    def _show_next_permission_request(self) -> None:
+        """Show the next queued tool permission request."""
+        if self._active_permission_request is not None or not self._permission_queue:
+            return
+        self._active_permission_request = self._permission_queue.pop(0)
+        self._open_permission_modal = True
 
     def _finish_permission_request(self, request_id: str, option_id: str | None) -> None:
         """Send the user's choice and display the next queued request.
@@ -1521,197 +1518,90 @@ class HarnessGUI:
             return
         self._acp_worker.respond_to_permission(request_id, option_id)
         self._active_permission_request = None
-        dpg.configure_item("permission_dialog", show=False)
-        dpg.delete_item("permission_options", children_only=True)
         self._show_next_permission_request()
-
-    def _on_permission_option(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Return the selected ACP permission option.
-
-        Parameters
-        ----------
-        sender : Any
-            Dear PyGui sender identifier.
-        app_data : Any
-            Dear PyGui callback value.
-        user_data : Any
-            Request ID and selected option ID.
-        """
-        request_id, option_id = user_data
-        self._finish_permission_request(request_id, option_id)
-
-    def _on_permission_cancel(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Cancel the active ACP permission request.
-
-        Parameters
-        ----------
-        sender : Any
-            Dear PyGui sender identifier.
-        app_data : Any
-            Dear PyGui callback value.
-        user_data : Any
-            Optional callback data.
-        """
-        request = self._active_permission_request
-        if request is not None:
-            self._finish_permission_request(request["request_id"], None)
 
     def _clear_permission_requests(self) -> None:
         """Clear permission dialogs after disconnect."""
         self._permission_queue.clear()
         self._active_permission_request = None
-        dpg.configure_item("permission_dialog", show=False)
-        dpg.delete_item("permission_options", children_only=True)
+        self._open_permission_modal = False
 
     def close(self) -> None:
         """Disconnect active clients and stop their workers."""
         self._acp_worker.close()
         self._openai_worker.close()
 
-    def _on_mode_change(self, sender: Any, app_data: Any, user_data: Any) -> None:
+    def _switch_mode(self, mode: str) -> None:
         """Switch between ACP and OpenAI-compatible connection settings.
 
         Parameters
         ----------
-        sender : Any
-            Dear PyGui sender identifier.
-        app_data : Any
-            Dear PyGui callback value.
-        user_data : Any
-            Optional callback data.
+        mode : str
+            Target mode name (``_MODE_ACP`` or ``_MODE_OPENAI``).
         """
-        if self._connecting or self._connected:
-            dpg.set_value("connection_mode", self._mode)
+        if self._connecting or self._connected or mode == self._mode:
             return
-        mode = dpg.get_value("connection_mode")
-        if mode not in (_MODE_ACP, _MODE_OPENAI) or mode == self._mode:
-            return
-        self._endpoints[self._mode] = dpg.get_value("endpoint")
-        self._tokens[self._mode] = dpg.get_value("token")
+        self._endpoints[self._mode] = self._endpoint_text
+        self._tokens[self._mode] = self._token_text
         self._mode = mode
-        dpg.set_value("endpoint", self._endpoints[mode])
-        dpg.set_value("token", self._tokens[mode])
-        if mode == _MODE_OPENAI:
-            dpg.set_value("endpoint_label", "OpenAI base URL")
-            dpg.set_value("token_label", "API key (optional)")
-            dpg.configure_item("model_group", show=True)
-            dpg.configure_item("acp_panels_group", show=False)
-        else:
-            dpg.set_value("endpoint_label", "ACP endpoint")
-            dpg.set_value("token_label", "Bearer token (optional)")
-            dpg.configure_item("model_group", show=False)
-            dpg.configure_item("acp_panels_group", show=True)
-        dpg.set_value("connection_status", "Disconnected")
+        self._endpoint_text = self._endpoints[mode]
+        self._token_text = self._tokens[mode]
+        self._connection_status = "Disconnected"
 
-    def _on_connect(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Start connecting to the entered ACP or OpenAI-compatible endpoint.
-
-        Parameters
-        ----------
-        sender : Any
-            Dear PyGui sender identifier.
-        app_data : Any
-            Dear PyGui callback value.
-        user_data : Any
-            Optional callback data.
-        """
-        endpoint = dpg.get_value("endpoint").strip()
-        token = dpg.get_value("token").strip()
+    def _on_connect(self) -> None:
+        """Start connecting to the entered ACP or OpenAI-compatible endpoint."""
+        endpoint = self._endpoint_text.strip()
+        token = self._token_text.strip()
         if not endpoint:
-            message = (
+            self._connection_status = (
                 "Enter an ACP WebSocket URL"
                 if self._mode == _MODE_ACP
                 else "Enter an OpenAI base URL"
             )
-            dpg.set_value("connection_status", message)
             return
         if self._mode == _MODE_OPENAI:
-            model = dpg.get_value("model").strip()
+            model = self._model_text.strip()
             if not model:
-                dpg.set_value("connection_status", "Enter a model name")
+                self._connection_status = "Enter a model name"
                 return
             self._connecting = True
-            dpg.set_value("connection_status", "Connecting...")
-            self._update_controls()
+            self._connection_status = "Connecting..."
             self._openai_worker.connect(endpoint, token, model)
             return
 
         self._connecting = True
-        dpg.set_value("connection_status", "Connecting...")
-        dpg.set_value("acp_model_text", "Model: requesting...")
-        dpg.set_value("workspace_status_text", "Workspace: requesting...")
-        dpg.set_value("session_capabilities_text", "Unknown")
-        self._update_controls()
+        self._connection_status = "Connecting..."
+        self._acp_model_text = "Model: requesting..."
+        self._workspace_status_text = "Workspace: requesting..."
+        self._session_capabilities_text = "Unknown"
         self._acp_worker.connect(endpoint, token)
 
-    def _on_disconnect(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Request disconnection from the active endpoint.
-
-        Parameters
-        ----------
-        sender : Any
-            Dear PyGui sender identifier.
-        app_data : Any
-            Dear PyGui callback value.
-        user_data : Any
-            Optional callback data.
-        """
+    def _on_disconnect(self) -> None:
+        """Request disconnection from the active endpoint."""
         if self._connecting or self._connected:
-            dpg.set_value("connection_status", "Disconnecting...")
+            self._connection_status = "Disconnecting..."
             self._active_worker().disconnect()
 
-    def _on_fetch_openai_models(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Fetch available model IDs from the entered OpenAI-compatible URL.
-
-        Parameters
-        ----------
-        sender : Any
-            Dear PyGui sender identifier.
-        app_data : Any
-            Dear PyGui callback value.
-        user_data : Any
-            Optional callback data.
-        """
+    def _on_fetch_openai_models(self) -> None:
+        """Fetch available model IDs from the entered OpenAI-compatible URL."""
         if self._mode != _MODE_OPENAI or self._connecting or self._connected or self._openai_models_busy:
             return
-        endpoint = dpg.get_value("endpoint").strip()
-        token = dpg.get_value("token").strip()
+        endpoint = self._endpoint_text.strip()
+        token = self._token_text.strip()
         if not endpoint:
-            dpg.set_value("openai_model_status", "Enter an OpenAI base URL first")
-            dpg.configure_item("openai_model_status", show=True)
+            self._openai_model_status = "Enter an OpenAI base URL first"
             return
         self._openai_models_busy = True
-        dpg.set_value("openai_model_status", "Fetching models...")
-        dpg.configure_item("openai_model_status", show=True)
-        self._update_controls()
+        self._openai_model_status = "Fetching models..."
         self._openai_worker.list_models(endpoint, token)
 
-    def _on_openai_model_picked(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Populate the OpenAI model input when a fetched model is selected.
-
-        Parameters
-        ----------
-        sender : Any
-            Dear PyGui sender identifier.
-        app_data : Any
-            Selected model identifier.
-        user_data : Any
-            Optional callback data.
-        """
-        if isinstance(app_data, str) and app_data:
-            dpg.set_value("model", app_data)
-
-    def _on_acp_model_selected(self, sender: Any, app_data: Any, user_data: Any) -> None:
+    def _on_acp_model_selected(self, selected: str) -> None:
         """Switch the active ACP session model when the user picks one.
 
         Parameters
         ----------
-        sender : Any
-            Dear PyGui sender identifier.
-        app_data : Any
+        selected : str
             Selected display label.
-        user_data : Any
-            Optional callback data.
         """
         if (
             self._mode != _MODE_ACP
@@ -1721,26 +1611,20 @@ class HarnessGUI:
             or self._acp_model_config_id is None
         ):
             return
-        selected = dpg.get_value("acp_model_combo")
         value = self._acp_model_by_label.get(selected)
         if not value:
             return
         self._acp_model_busy = True
-        dpg.set_value("acp_model_text", f"Model: switching to {selected}...")
-        self._update_controls()
+        self._acp_model_text = f"Model: switching to {selected}..."
         self._acp_worker.set_model(self._acp_model_config_id, value)
 
-    def _on_acp_thought_selected(self, sender: Any, app_data: Any, user_data: Any) -> None:
+    def _on_acp_thought_selected(self, selected: str) -> None:
         """Switch the active ACP thinking level when the user picks one.
 
         Parameters
         ----------
-        sender : Any
-            Dear PyGui sender identifier.
-        app_data : Any
+        selected : str
             Selected display label.
-        user_data : Any
-            Optional callback data.
         """
         if (
             self._mode != _MODE_ACP
@@ -1750,16 +1634,13 @@ class HarnessGUI:
             or self._acp_thought_config_id is None
         ):
             return
-        selected = dpg.get_value("acp_thought_combo")
         value = self._acp_thought_by_label.get(selected)
         if not value:
             return
         self._acp_model_busy = True
-        dpg.set_value(
-            "acp_model_text",
-            f"Model: {self._acp_model_label or 'unknown'} · Thinking: switching to {selected}...",
+        self._acp_model_text = (
+            f"Model: {self._acp_model_label or 'unknown'} · Thinking: switching to {selected}..."
         )
-        self._update_controls()
         self._acp_worker.set_model(self._acp_thought_config_id, value)
 
     def _refresh_acp_model_text(self) -> None:
@@ -1769,67 +1650,30 @@ class HarnessGUI:
         text = f"Model: {self._acp_model_label}"
         if self._acp_thought_label:
             text += f" · Thinking: {self._acp_thought_label}"
-        dpg.set_value("acp_model_text", text)
+        self._acp_model_text = text
 
-    def _sync_acp_model_row(self) -> None:
-        """Adjust widths and visibility for the ACP model and thinking row."""
-        has_model = bool(self._acp_model_by_label)
-        has_thought = bool(self._acp_thought_by_label)
-        dpg.configure_item("acp_model_combo", width=-170 if has_thought else -1)
-        dpg.configure_item("acp_model_row", show=has_model or has_thought)
-
-    def _on_workspace_upload(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Open the local file picker for workspace uploads.
-
-        Parameters
-        ----------
-        sender : Any
-            Dear PyGui sender identifier.
-        app_data : Any
-            Dear PyGui callback value.
-        user_data : Any
-            Optional callback data.
-        """
+    def _on_workspace_upload(self) -> None:
+        """Open the native file picker for workspace uploads."""
         if (
             self._mode == _MODE_ACP
             and self._connected
             and not self._sending
             and not self._workspace_file_busy
+            and self._file_dialog is None
         ):
-            dpg.configure_item("workspace_file_dialog", show=True)
+            self._file_dialog = pfd.open_file("Upload workspace file")
 
-    def _on_workspace_file_selected(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Upload the selected local file to the active workspace.
-
-        Parameters
-        ----------
-        sender : Any
-            Dear PyGui sender identifier.
-        app_data : Any
-            File dialog selection data.
-        user_data : Any
-            Optional callback data.
-        """
-        dialog_info = dpg.get_file_dialog_info(sender)
-        data_sources = [data for data in (app_data, dialog_info) if isinstance(data, dict)]
-        candidates: list[str] = []
-        for data in data_sources:
-            file_path = data.get("file_path_name")
-            if isinstance(file_path, str):
-                candidates.append(file_path)
-            for key in ("file_path_names", "selections"):
-                selections = data.get(key)
-                if isinstance(selections, dict):
-                    candidates.extend(
-                        path for path in selections.values() if isinstance(path, str)
-                    )
-            current_path = data.get("current_path")
-            file_name = data.get("file_name")
-            if isinstance(current_path, str) and isinstance(file_name, str) and file_name:
-                candidates.append(str(Path(current_path) / file_name))
-        file_path = next((path for path in candidates if Path(path).is_file()), None)
-        if not file_path:
-            dpg.set_value("workspace_file_status", "No valid file selected")
+    def _poll_file_dialog(self) -> None:
+        """Complete a pending native file dialog selection if ready."""
+        if self._file_dialog is None or not self._file_dialog.ready():
+            return
+        selected = self._file_dialog.result()
+        self._file_dialog = None
+        if not selected:
+            return
+        file_path = selected[0]
+        if not Path(file_path).is_file():
+            self._workspace_file_status = "No valid file selected"
             return
         if (
             self._mode != _MODE_ACP
@@ -1839,20 +1683,15 @@ class HarnessGUI:
         ):
             return
         self._workspace_file_busy = True
-        dpg.set_value("workspace_file_status", f"Uploading {Path(file_path).name}...")
-        self._update_controls()
+        self._workspace_file_status = f"Uploading {Path(file_path).name}..."
         self._acp_worker.upload_workspace_file(file_path)
 
-    def _on_workspace_remove_file(self, sender: Any, app_data: Any, user_data: Any) -> None:
+    def _on_workspace_remove_file(self, name: str) -> None:
         """Remove a selected file from the active workspace.
 
         Parameters
         ----------
-        sender : Any
-            Dear PyGui sender identifier.
-        app_data : Any
-            Dear PyGui callback value.
-        user_data : Any
+        name : str
             Workspace file name.
         """
         if (
@@ -1863,32 +1702,20 @@ class HarnessGUI:
         ):
             return
         self._workspace_file_busy = True
-        dpg.set_value("workspace_file_status", f"Removing {user_data}...")
-        self._update_controls()
-        self._acp_worker.delete_workspace_file(user_data)
+        self._workspace_file_status = f"Removing {name}..."
+        self._acp_worker.delete_workspace_file(name)
 
-    def _on_send(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Send the entered chat message.
-
-        Parameters
-        ----------
-        sender : Any
-            Dear PyGui sender identifier.
-        app_data : Any
-            Dear PyGui callback value.
-        user_data : Any
-            Optional callback data.
-        """
+    def _on_send(self) -> None:
+        """Send the entered chat message."""
         if not self._connected or self._sending or self._workspace_file_busy:
             return
-        text = dpg.get_value("message_input")
+        text = self._message_text
         if not text.strip():
             return
         self._sending = True
         self._active_box_role = None
-        dpg.set_value("message_input", "")
+        self._message_text = ""
         self._conversation.start_message("user", text)
-        self._update_controls()
         self._active_worker().send_prompt(text)
 
     def _ensure_active_box(self, role: str) -> None:
@@ -1903,84 +1730,39 @@ class HarnessGUI:
             self._conversation.start_message(role)
             self._active_box_role = role
 
-    def scroll_transcript_to_bottom(self) -> None:
-        """Scroll after transcript layout has updated for the current frame."""
-        self._conversation.scroll_to_bottom()
-
-    def _update_controls(self) -> None:
-        """Enable controls according to connection and prompt state."""
-        active = self._connecting or self._connected
-        can_send = self._connected and not self._sending and not self._workspace_file_busy
-        can_manage_files = (
-            self._mode == _MODE_ACP
-            and self._connected
-            and not self._sending
-            and not self._workspace_file_busy
-        )
-        can_switch_acp_model = (
-            self._mode == _MODE_ACP
-            and self._connected
-            and not self._sending
-            and not self._acp_model_busy
-        )
-        can_fetch_openai_models = (
-            self._mode == _MODE_OPENAI
-            and not active
-            and not self._openai_models_busy
-        )
-        dpg.configure_item("connection_mode", enabled=not active)
-        dpg.configure_item("connect_button", enabled=not active)
-        dpg.configure_item("disconnect_button", enabled=active)
-        dpg.configure_item("endpoint", enabled=not active)
-        dpg.configure_item("model", enabled=not active)
-        dpg.configure_item("fetch_models_button", enabled=can_fetch_openai_models)
-        dpg.configure_item("openai_model_combo", enabled=not active and not self._openai_models_busy)
-        dpg.configure_item("acp_model_combo", enabled=can_switch_acp_model)
-        dpg.configure_item("acp_thought_combo", enabled=can_switch_acp_model)
-        dpg.configure_item("token", enabled=not active)
-        dpg.configure_item("message_input", enabled=can_send)
-        dpg.configure_item("send_button", enabled=can_send)
-        dpg.configure_item("workspace_upload_button", enabled=can_manage_files)
-        for tag in self._workspace_file_remove_tags:
-            dpg.configure_item(tag, enabled=can_manage_files)
-
 
 def main() -> int:
-    """Launch the Dear PyGui ACP chat client.
+    """Launch the imgui-bundle chat client.
 
     Returns
     -------
     int
         Process exit status.
     """
-    dpg.create_context()
-    gui: HarnessGUI | None = None
-    try:
-        dpg.configure_app(manual_callback_management=True)
-        with dpg.font_registry() as font_registry:
-            app_font = dpg.add_font(
-                str(_FONT_PATH),
-                16,
-                tag="app_font",
-                parent=font_registry,
-            )
-        dpg.bind_font(app_font)
-        gui = HarnessGUI()
-        gui.build()
-        dpg.create_viewport(title="DearPyHarness", width=960, height=720)
-        dpg.setup_dearpygui()
-        dpg.show_viewport()
-        while dpg.is_dearpygui_running():
-            callbacks = dpg.get_callback_queue()
-            if callbacks:
-                dpg.run_callbacks(callbacks)
-            gui.process_events()
-            dpg.render_dearpygui_frame()
-            gui.scroll_transcript_to_bottom()
-    finally:
-        if gui is not None:
-            gui.close()
-        dpg.destroy_context()
+    gui = HarnessGUI()
+    runner_params = hello_imgui.RunnerParams()
+    runner_params.app_window_params.window_title = "DearPyHarness"
+    runner_params.app_window_params.window_geometry.size = (960, 720)
+    runner_params.imgui_window_params.default_imgui_window_type = (
+        hello_imgui.DefaultImGuiWindowType.no_default_window
+    )
+    runner_params.ini_disable = True
+    runner_params.imgui_window_params.remember_theme = False
+    runner_params.imgui_window_params.tweaked_theme.theme = (
+        hello_imgui.ImGuiTheme_.so_dark_accent_blue
+    )
+    runner_params.callbacks.show_gui = gui.render
+    runner_params.callbacks.before_exit = gui.close
+
+    md_options = imgui_md.MarkdownOptions()
+    md_options.hard_soft_breaks = True
+    md_options.selectable_text = True
+
+    add_ons = immapp.AddOnsParams()
+    add_ons.with_markdown = True
+    add_ons.with_markdown_options = md_options
+
+    immapp.run(runner_params=runner_params, add_ons_params=add_ons)
     return 0
 
 
