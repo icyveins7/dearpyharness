@@ -914,6 +914,14 @@ class HarnessGUI:
         self._acp_worker = _ACPClientWorker(self._events)
         self._openai_worker = _OpenAIClientWorker(self._events)
         self._mode = _MODE_ACP
+        self._endpoints = {
+            _MODE_ACP: _DEFAULT_ENDPOINT,
+            _MODE_OPENAI: _DEFAULT_OPENAI_ENDPOINT,
+        }
+        self._tokens = {
+            _MODE_ACP: "",
+            _MODE_OPENAI: "",
+        }
         self._connecting = False
         self._connected = False
         self._sending = False
@@ -1347,22 +1355,21 @@ class HarnessGUI:
             dpg.set_value("connection_mode", self._mode)
             return
         mode = dpg.get_value("connection_mode")
-        if mode not in (_MODE_ACP, _MODE_OPENAI):
+        if mode not in (_MODE_ACP, _MODE_OPENAI) or mode == self._mode:
             return
+        self._endpoints[self._mode] = dpg.get_value("endpoint")
+        self._tokens[self._mode] = dpg.get_value("token")
         self._mode = mode
-        endpoint = dpg.get_value("endpoint").strip()
+        dpg.set_value("endpoint", self._endpoints[mode])
+        dpg.set_value("token", self._tokens[mode])
         if mode == _MODE_OPENAI:
             dpg.set_value("endpoint_label", "OpenAI base URL")
             dpg.set_value("token_label", "API key (optional)")
-            if not endpoint or endpoint == _DEFAULT_ENDPOINT:
-                dpg.set_value("endpoint", _DEFAULT_OPENAI_ENDPOINT)
             dpg.configure_item("model_group", show=True)
             dpg.configure_item("acp_panels_group", show=False)
         else:
             dpg.set_value("endpoint_label", "ACP endpoint")
             dpg.set_value("token_label", "Bearer token (optional)")
-            if not endpoint or endpoint == _DEFAULT_OPENAI_ENDPOINT:
-                dpg.set_value("endpoint", _DEFAULT_ENDPOINT)
             dpg.configure_item("model_group", show=False)
             dpg.configure_item("acp_panels_group", show=True)
         dpg.set_value("connection_status", "Disconnected")
