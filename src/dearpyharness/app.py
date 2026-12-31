@@ -926,8 +926,7 @@ class HarnessGUI:
         self._connecting = False
         self._connected = False
         self._sending = False
-        self._agent_turn_open = False
-        self._thought_open = False
+        self._active_box_role: str | None = None
         self._workspace_file_busy = False
         self._workspace_file_remove_tags: list[str] = []
         self._permission_queue: list[dict[str, Any]] = []
@@ -1109,10 +1108,10 @@ class HarnessGUI:
                 self._connected = True
                 if self._mode == _MODE_ACP:
                     dpg.set_value("connection_status", f"Connected · session {payload}")
-                    self._conversation.append(f"Connected to ACP session {payload}\n\n")
+                    self._conversation.start_message("system", f"Connected to ACP session {payload}")
                 else:
                     dpg.set_value("connection_status", f"Connected · {payload}")
-                    self._conversation.append(f"Connected to {payload}\n\n")
+                    self._conversation.start_message("system", f"Connected to {payload}")
                 focus_message = True
             elif event == "workspace":
                 dpg.set_value("workspace_status_text", f"Workspace: {payload['path']}")
@@ -1137,45 +1136,34 @@ class HarnessGUI:
                 self._permission_queue.append(payload)
                 self._show_next_permission_request()
             elif event == "thought_chunk":
-                if not self._thought_open:
-                    raw = self._conversation.raw_text
-                    prefix = "" if not raw or raw.endswith("\n") else "\n"
-                    self._conversation.append(f"{prefix}[Thinking]\n")
-                    self._thought_open = True
-                self._conversation.append(payload)
+                self._ensure_active_box("thinking")
+                self._conversation.append_to_current(payload)
             elif event == "agent_chunk":
-                self._close_thought_block()
-                if not self._agent_turn_open:
-                    self._conversation.append("Agent: ")
-                    self._agent_turn_open = True
-                self._conversation.append(payload)
+                self._ensure_active_box("agent")
+                self._conversation.append_to_current(payload)
             elif event in ("tool_call", "tool_call_update"):
-                self._close_thought_block()
-                self._conversation.append(f"{payload}\n")
+                self._ensure_active_box("agent")
+                current = self._conversation.current_text()
+                prefix = "" if not current or current.endswith("\n") else "\n"
+                self._conversation.append_to_current(f"{prefix}{payload}\n")
             elif event == "error":
-                self._close_thought_block()
+                self._active_box_role = None
                 dpg.set_value("connection_status", "Connection error")
                 if dpg.get_value("acp_model_text") == "Model: requesting...":
                     dpg.set_value("acp_model_text", "Model: unavailable")
                 if dpg.get_value("workspace_status_text") == "Workspace: requesting...":
                     dpg.set_value("workspace_status_text", "Workspace: unavailable")
-                self._conversation.append(f"\n[Error] {payload}\n")
+                self._conversation.start_message("system", f"[Error] {payload}")
             elif event == "turn_finished":
-                self._close_thought_block()
-                if self._agent_turn_open:
-                    self._conversation.append("\n\n")
-                self._agent_turn_open = False
+                self._active_box_role = None
                 self._sending = False
                 focus_message = True
             elif event == "disconnected":
-                self._close_thought_block()
-                if self._agent_turn_open:
-                    self._conversation.append("\n\n")
                 self._connecting = False
                 self._connected = False
                 self._sending = False
                 self._workspace_file_busy = False
-                self._agent_turn_open = False
+                self._active_box_role = None
                 dpg.set_value("connection_status", "Disconnected")
                 dpg.set_value("acp_model_text", "Model: not connected")
                 dpg.set_value("session_capabilities_text", "Unknown")
@@ -1511,19 +1499,23 @@ class HarnessGUI:
         if not text.strip():
             return
         self._sending = True
-        self._agent_turn_open = True
+        self._active_box_role = None
         dpg.set_value("message_input", "")
-        self._conversation.append(f"You: {text}\n\nAgent: ")
+        self._conversation.start_message("user", text)
         self._update_controls()
         self._active_worker().send_prompt(text)
 
-    def _close_thought_block(self) -> None:
-        """Close an open thinking block before rendering subsequent output."""
-        if not self._thought_open:
-            return
-        prefix = "" if self._conversation.raw_text.endswith("\n") else "\n"
-        self._conversation.append(f"{prefix}[/Thinking]\n")
-        self._thought_open = False
+    def _ensure_active_box(self, role: str) -> None:
+        """Open a new message box when the active response role changes.
+
+        Parameters
+        ----------
+        role : str
+            Box role to ensure (``"thinking"`` or ``"agent"``).
+        """
+        if self._active_box_role != role:
+            self._conversation.start_message(role)
+            self._active_box_role = role
 
     def scroll_transcript_to_bottom(self) -> None:
         """Scroll after transcript layout has updated for the current frame."""

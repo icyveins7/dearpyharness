@@ -1,18 +1,44 @@
-"""Mountable Dear PyGui conversation transcript pane."""
+"""Mountable Dear PyGui conversation pane with per-turn message boxes."""
 
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Any
 
 import dearpygui.dearpygui as dpg
 
+_ROLE_LABELS = {
+    "user": "You",
+    "agent": "Model",
+    "thinking": "Model (Thinking)",
+    "system": "System",
+}
+_ROLE_COLORS = {
+    "user": ((36, 52, 74, 255), (140, 195, 255, 255)),
+    "agent": ((34, 38, 46, 255), (170, 225, 175, 255)),
+    "thinking": ((34, 38, 46, 255), (170, 225, 175, 255)),
+    "system": ((44, 40, 34, 255), (220, 195, 135, 255)),
+}
+
+
+@dataclass
+class _MessageEntry:
+    """State and widget tags for a single message box."""
+
+    role: str
+    box_tag: str
+    text_tag: str
+    raw_text: str = ""
+    wrap_width: int = 0
+    dirty: bool = True
+
 
 class ConversationPane:
-    """Mountable scrollable conversation transcript widget."""
+    """Mountable scrollable area containing per-turn message windows."""
 
     def __init__(self, tag_prefix: str = "transcript", font: str = "app_font") -> None:
-        """Initialize transcript buffer and Dear PyGui widget tags.
+        """Initialize message state and Dear PyGui widget tags.
 
         Parameters
         ----------
@@ -21,19 +47,33 @@ class ConversationPane:
         font : str, optional
             Font tag used to measure line wrapping.
         """
+        self._tag_prefix = tag_prefix
         self._panel_tag = f"{tag_prefix}_panel"
-        self._text_tag = f"{tag_prefix}_text"
         self._handler_tag = f"{tag_prefix}_resize_handler"
         self._font = font
-        self._raw_text = ""
-        self._wrap_width = 0
-        self._dirty = True
+        self._built = False
+        self._messages: list[_MessageEntry] = []
         self._scroll_pending = False
+        self._last_panel_width = 0
+        self._role_themes: dict[str, int | str] = {}
+        self._text_theme: int | str | None = None
 
     @property
-    def raw_text(self) -> str:
-        """Return the unwrapped raw transcript text."""
-        return self._raw_text
+    def messages(self) -> list[tuple[str, str]]:
+        """Return ``(role, raw_text)`` pairs for all message boxes."""
+        return [(entry.role, entry.raw_text) for entry in self._messages]
+
+    def current_text(self) -> str:
+        """Return the raw text of the most recent message box.
+
+        Returns
+        -------
+        str
+            Current message text, or an empty string if no messages exist.
+        """
+        if not self._messages:
+            return ""
+        return self._messages[-1].raw_text
 
     def build(
         self,
@@ -41,7 +81,7 @@ class ConversationPane:
         width: int = -1,
         height: int = -1,
     ) -> str:
-        """Create the scrollable conversation widgets inside a container.
+        """Create the scrollable conversation pane inside a container.
 
         Parameters
         ----------
@@ -66,66 +106,138 @@ class ConversationPane:
         if parent is not None:
             panel_kwargs["parent"] = parent
 
-        with dpg.child_window(**panel_kwargs):
-            dpg.add_input_text(
-                label="",
-                tag=self._text_tag,
-                multiline=True,
-                readonly=True,
-                width=-1,
-                height=200,
-            )
-        with dpg.theme() as transcript_theme:
+        dpg.add_child_window(**panel_kwargs)
+        with dpg.theme() as text_theme:
             with dpg.theme_component(dpg.mvInputText):
                 dpg.add_theme_color(dpg.mvThemeCol_FrameBg, (0, 0, 0, 0))
                 dpg.add_theme_color(dpg.mvThemeCol_Border, (0, 0, 0, 0))
                 dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 0, 0)
-        dpg.bind_item_theme(self._text_tag, transcript_theme)
+        self._text_theme = text_theme
+
+        for role, (bg_color, _) in _ROLE_COLORS.items():
+            with dpg.theme() as box_theme:
+                with dpg.theme_component(dpg.mvChildWindow):
+                    dpg.add_theme_color(dpg.mvThemeCol_ChildBg, bg_color)
+            self._role_themes[role] = box_theme
+
         with dpg.item_handler_registry(tag=self._handler_tag):
             dpg.add_item_resize_handler(callback=self._on_resize)
         dpg.bind_item_handler_registry(self._panel_tag, self._handler_tag)
+
+        self._built = True
+        for entry in self._messages:
+            self._mount_message(entry)
         return self._panel_tag
 
-    def append(self, text: str) -> None:
-        """Append text to the raw transcript buffer.
+    def start_message(self, role: str, text: str = "") -> str:
+        """Spawn a new message box for ``role`` and return its box tag.
+
+        Parameters
+        ----------
+        role : str
+            Message author role (``"user"``, ``"agent"``, or ``"system"``).
+        text : str, optional
+            Initial text to place in the message box.
+
+        Returns
+        -------
+        str
+            Dear PyGui tag of the created message box.
+        """
+        index = len(self._messages)
+        entry = _MessageEntry(
+            role=role,
+            box_tag=f"{self._tag_prefix}_msg_{index}",
+            text_tag=f"{self._tag_prefix}_msg_{index}_text",
+            raw_text=text,
+            dirty=True,
+        )
+        self._messages.append(entry)
+        if self._built:
+            self._mount_message(entry)
+        self._scroll_pending = True
+        return entry.box_tag
+
+    def append_to_current(self, text: str) -> None:
+        """Append text to the most recent message box.
 
         Parameters
         ----------
         text : str
-            Text to append.
+            Text fragment to append.
         """
-        self._raw_text += text
-        self._dirty = True
+        if not self._messages:
+            self.start_message("agent", text)
+            return
+        entry = self._messages[-1]
+        entry.raw_text += text
+        entry.dirty = True
         self._scroll_pending = True
 
     def scroll_to_bottom(self) -> None:
         """Scroll to the bottom after layout updates for the current frame."""
-        if self._scroll_pending:
+        if self._scroll_pending and self._built:
             maximum = dpg.get_y_scroll_max(self._panel_tag)
             dpg.set_y_scroll(self._panel_tag, maximum, when=dpg.mvSetScrollFlags_Both)
             self._scroll_pending = False
 
     def update(self) -> None:
-        """Reflow the selectable transcript to its current pixel width."""
-        width = dpg.get_item_rect_size(self._text_tag)[0]
-        if width <= 0 or not self._raw_text:
+        """Reflow dirty message boxes to the current pane width."""
+        if not self._built or not self._messages:
             return
-        wrap_width = max(120, int(width) - 12)
-        if wrap_width == self._wrap_width and not self._dirty:
+        panel_width = int(dpg.get_item_rect_size(self._panel_tag)[0])
+        if panel_width <= 0:
             return
+        if panel_width != self._last_panel_width:
+            for entry in self._messages:
+                entry.dirty = True
+            self._last_panel_width = panel_width
 
-        wrapped = self._wrap_text(self._raw_text, wrap_width)
-        dpg.set_value(self._text_tag, wrapped)
         line_height = dpg.get_text_size("Ag", font=self._font)[1]
-        line_count = wrapped.count("\n") + 1
-        panel_height = int(dpg.get_item_rect_size(self._panel_tag)[1])
-        # Keep the input taller than its text so the parent owns vertical scrolling.
-        dpg.configure_item(
-            self._text_tag,
-            height=max(120, panel_height, int(line_height * line_count + 40)),
-        )
-        self._wrap_width = wrap_width
-        self._dirty = False
+        for entry in self._messages:
+            text_width = int(dpg.get_item_rect_size(entry.text_tag)[0])
+            effective_width = text_width if text_width > 0 else max(120, panel_width - 48)
+            wrap_width = max(120, effective_width - 12)
+            if wrap_width == entry.wrap_width and not entry.dirty:
+                continue
+
+            wrapped = self._wrap_text(entry.raw_text, wrap_width)
+            dpg.set_value(entry.text_tag, wrapped)
+            line_count = wrapped.count("\n") + 1
+            text_height = max(int(line_height + 12), int(line_height * line_count + 12))
+            box_height = int(line_height + 4 + text_height + 20)
+            dpg.configure_item(entry.text_tag, height=text_height)
+            dpg.configure_item(entry.box_tag, height=box_height)
+            entry.wrap_width = wrap_width
+            entry.dirty = False
+
+    def _mount_message(self, entry: _MessageEntry) -> None:
+        """Create Dear PyGui widgets for a message box inside the pane."""
+        header = _ROLE_LABELS.get(entry.role, entry.role.title())
+        _, header_color = _ROLE_COLORS.get(entry.role, ((34, 38, 46, 255), (220, 220, 220, 255)))
+        with dpg.child_window(
+            tag=entry.box_tag,
+            parent=self._panel_tag,
+            width=-1,
+            height=64,
+            border=True,
+            no_scrollbar=True,
+            no_scroll_with_mouse=True,
+        ):
+            dpg.add_text(header, color=header_color)
+            dpg.add_input_text(
+                label="",
+                tag=entry.text_tag,
+                default_value=entry.raw_text,
+                multiline=True,
+                readonly=True,
+                width=-1,
+                height=32,
+            )
+        if entry.role in self._role_themes:
+            dpg.bind_item_theme(entry.box_tag, self._role_themes[entry.role])
+        if self._text_theme is not None:
+            dpg.bind_item_theme(entry.text_tag, self._text_theme)
 
     def _wrap_text(self, text: str, max_width: int) -> str:
         """Insert display line breaks using the active font's pixel metrics.
@@ -133,14 +245,14 @@ class ConversationPane:
         Parameters
         ----------
         text : str
-            Original transcript text.
+            Original message text.
         max_width : int
             Maximum line width in pixels.
 
         Returns
         -------
         str
-            Transcript wrapped at word boundaries.
+            Text wrapped at word boundaries.
         """
         wrapped_lines: list[str] = []
         for paragraph in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
@@ -163,7 +275,7 @@ class ConversationPane:
         return "\n".join(wrapped_lines)
 
     def _on_resize(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Mark the transcript for reflow after its panel resizes.
+        """Mark all message boxes dirty after the pane resizes.
 
         Parameters
         ----------
@@ -174,4 +286,5 @@ class ConversationPane:
         user_data : Any
             Optional callback data.
         """
-        self._dirty = True
+        for entry in self._messages:
+            entry.dirty = True
