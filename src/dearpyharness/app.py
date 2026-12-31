@@ -948,7 +948,7 @@ class HarnessGUI:
 
     def build(self) -> None:
         """Create the chat interface widgets."""
-        with dpg.window(label="DearPyHarness", tag="main_window"):
+        with dpg.window(label="DearPyHarness", tag="main_window", width=900, height=680):
             dpg.add_text("HARNESS CHAT", bullet=True)
             dpg.add_separator()
             dpg.add_text("Connection mode")
@@ -1688,7 +1688,6 @@ def main() -> int:
         gui = HarnessGUI()
         gui.build()
         dpg.create_viewport(title="DearPyHarness", width=960, height=720)
-        dpg.set_primary_window("main_window", True)
         dpg.setup_dearpygui()
         dpg.show_viewport()
         while dpg.is_dearpygui_running():
