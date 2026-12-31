@@ -18,9 +18,13 @@ from acp.schema import (
     AllowedOutcome,
     AgentCapabilities,
     AgentMessageChunk,
+    AgentThoughtChunk,
+    ConfigOptionUpdate,
     DeniedOutcome,
     PermissionOption,
     RequestPermissionResponse,
+    SessionConfigOptionSelect,
+    SessionConfigSelectGroup,
     TextContentBlock,
     ToolCallProgress,
     ToolCallStart,
@@ -82,6 +86,51 @@ def _format_session_capabilities(agent_capabilities: AgentCapabilities | None) -
             lines.append(f"{label}: supported")
 
     return "\n".join(lines)
+
+
+def _extract_acp_model(config_options: list[Any] | None) -> str | None:
+    """Extract the active model label from ACP session config options.
+
+    Parameters
+    ----------
+    config_options : list[Any] | None
+        Configuration options returned by ``session/new`` or ``config_option_update``.
+
+    Returns
+    -------
+    str | None
+        Human-readable active model label, or ``None`` if not advertised.
+    """
+    if not config_options:
+        return None
+
+    select_options = [
+        option for option in config_options if isinstance(option, SessionConfigOptionSelect)
+    ]
+    model_option = next(
+        (option for option in select_options if option.category == "model"),
+        None,
+    )
+    if model_option is None:
+        model_option = next(
+            (option for option in select_options if option.id == "model"),
+            None,
+        )
+    if model_option is None or not model_option.current_value:
+        return None
+
+    current_value = model_option.current_value
+    choices = []
+    for item in model_option.options:
+        if isinstance(item, SessionConfigSelectGroup):
+            choices.extend(item.options)
+        else:
+            choices.append(item)
+
+    label = next((choice.name for choice in choices if choice.value == current_value), None)
+    if label and label != current_value:
+        return f"{label} ({current_value})"
+    return current_value
 
 
 def _format_tool_update(update: ToolCallStart | ToolCallProgress, title: str, label: str) -> str:
@@ -165,6 +214,14 @@ class _HarnessClient(Client):
             text = getattr(update.content, "text", None)
             if text:
                 self._events.put(("agent_chunk", text))
+        elif isinstance(update, AgentThoughtChunk):
+            text = getattr(update.content, "text", None)
+            if text:
+                self._events.put(("thought_chunk", text))
+        elif isinstance(update, ConfigOptionUpdate):
+            model = _extract_acp_model(update.config_options)
+            if model is not None:
+                self._events.put(("acp_model", model))
         elif isinstance(update, ToolCallStart):
             line = _format_tool_update(update, update.title, "Tool call")
             details = update.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -430,6 +487,8 @@ class _ACPClientWorker:
             )
             session = await connection.new_session(cwd=workspace_path)
             self._session_id = session.session_id
+            model = _extract_acp_model(session.config_options)
+            self._events.put(("acp_model", model or "unknown"))
             await self._refresh_workspace_files()
             self._events.put(
                 (
@@ -580,6 +639,69 @@ class _ACPClientWorker:
             except TimeoutError:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+
+class _ThinkTagParser:
+    """Split streamed text into reasoning and answer chunks on ``<think>`` tags."""
+
+    def __init__(self) -> None:
+        """Initialize parser state outside any ``<think>`` block."""
+        self._in_think = False
+        self._buffer = ""
+
+    def feed(self, text: str) -> list[tuple[str, str]]:
+        """Process the next streamed text fragment.
+
+        Parameters
+        ----------
+        text : str
+            Incoming text fragment from a completion delta.
+
+        Returns
+        -------
+        list[tuple[str, str]]
+            Sequence of ``("thought_chunk" | "agent_chunk", text)`` pairs.
+        """
+        self._buffer += text
+        items: list[tuple[str, str]] = []
+        while self._buffer:
+            tag = "</think>" if self._in_think else "<think>"
+            kind = "thought_chunk" if self._in_think else "agent_chunk"
+            index = self._buffer.find(tag)
+            if index != -1:
+                if index > 0:
+                    items.append((kind, self._buffer[:index]))
+                self._buffer = self._buffer[index + len(tag) :]
+                self._in_think = not self._in_think
+                continue
+
+            hold = 0
+            max_prefix = min(len(tag) - 1, len(self._buffer))
+            for size in range(max_prefix, 0, -1):
+                if self._buffer.endswith(tag[:size]):
+                    hold = size
+                    break
+            emit_len = len(self._buffer) - hold
+            if emit_len > 0:
+                items.append((kind, self._buffer[:emit_len]))
+                self._buffer = self._buffer[emit_len:]
+            break
+        return items
+
+    def flush(self) -> list[tuple[str, str]]:
+        """Flush any buffered trailing characters at end of stream.
+
+        Returns
+        -------
+        list[tuple[str, str]]
+            Remaining ``("thought_chunk" | "agent_chunk", text)`` pair, if any.
+        """
+        if not self._buffer:
+            return []
+        kind = "thought_chunk" if self._in_think else "agent_chunk"
+        remaining = self._buffer
+        self._buffer = ""
+        return [(kind, remaining)]
 
 
 class _OpenAIClientWorker:
@@ -733,13 +855,26 @@ class _OpenAIClientWorker:
                 stream=True,
             )
             reply_parts: list[str] = []
+            parser = _ThinkTagParser()
             async for chunk in stream:
                 if not chunk.choices:
                     continue
-                content = chunk.choices[0].delta.content
+                delta = chunk.choices[0].delta
+                reasoning = getattr(delta, "reasoning_content", None) or getattr(
+                    delta, "reasoning", None
+                )
+                if isinstance(reasoning, str) and reasoning:
+                    self._events.put(("thought_chunk", reasoning))
+                content = delta.content
                 if content:
-                    reply_parts.append(content)
-                    self._events.put(("agent_chunk", content))
+                    for kind, piece in parser.feed(content):
+                        if kind == "agent_chunk":
+                            reply_parts.append(piece)
+                        self._events.put((kind, piece))
+            for kind, piece in parser.flush():
+                if kind == "agent_chunk":
+                    reply_parts.append(piece)
+                self._events.put((kind, piece))
             self._messages = [
                 *request_messages,
                 {"role": "assistant", "content": "".join(reply_parts)},
@@ -783,6 +918,7 @@ class HarnessGUI:
         self._connected = False
         self._sending = False
         self._agent_turn_open = False
+        self._thought_open = False
         self._workspace_file_busy = False
         self._workspace_file_remove_tags: list[str] = []
         self._permission_queue: list[dict[str, Any]] = []
@@ -847,6 +983,11 @@ class HarnessGUI:
             )
             dpg.add_text("Disconnected", tag="connection_status")
             with dpg.group(tag="acp_panels_group"):
+                dpg.add_text(
+                    "Model: not connected",
+                    tag="acp_model_text",
+                    wrap=840,
+                )
                 dpg.add_text(
                     "Workspace: not connected",
                     tag="workspace_status_text",
@@ -1006,28 +1147,47 @@ class HarnessGUI:
                 self._workspace_file_busy = False
             elif event == "session_capabilities":
                 dpg.set_value("session_capabilities_text", payload)
+            elif event == "acp_model":
+                dpg.set_value("acp_model_text", f"Model: {payload}")
             elif event == "permission_request":
                 self._permission_queue.append(payload)
                 self._show_next_permission_request()
+            elif event == "thought_chunk":
+                if not self._thought_open:
+                    prefix = (
+                        ""
+                        if not self._transcript_raw or self._transcript_raw.endswith("\n")
+                        else "\n"
+                    )
+                    self._append(f"{prefix}[Thinking]\n")
+                    self._thought_open = True
+                self._append(payload)
             elif event == "agent_chunk":
+                self._close_thought_block()
                 if not self._agent_turn_open:
                     self._append("Agent: ")
                     self._agent_turn_open = True
                 self._append(payload)
             elif event in ("tool_call", "tool_call_update"):
+                self._close_thought_block()
                 self._append(f"{payload}\n")
             elif event == "error":
+                self._close_thought_block()
                 dpg.set_value("connection_status", "Connection error")
+                if dpg.get_value("acp_model_text") == "Model: requesting...":
+                    dpg.set_value("acp_model_text", "Model: unavailable")
                 if dpg.get_value("workspace_status_text") == "Workspace: requesting...":
                     dpg.set_value("workspace_status_text", "Workspace: unavailable")
                 self._append(f"\n[Error] {payload}\n")
             elif event == "turn_finished":
+                self._close_thought_block()
                 if self._agent_turn_open:
                     self._append("\n\n")
                 self._agent_turn_open = False
                 self._sending = False
                 focus_message = True
             elif event == "disconnected":
+                self._close_thought_block()
                 if self._agent_turn_open:
                     self._append("\n\n")
                 self._connecting = False
@@ -1036,6 +1196,7 @@ class HarnessGUI:
                 self._workspace_file_busy = False
                 self._agent_turn_open = False
                 dpg.set_value("connection_status", "Disconnected")
+                dpg.set_value("acp_model_text", "Model: not connected")
                 dpg.set_value("session_capabilities_text", "Unknown")
                 self._clear_permission_requests()
 
@@ -1241,6 +1402,7 @@ class HarnessGUI:
 
         self._connecting = True
         dpg.set_value("connection_status", "Connecting...")
+        dpg.set_value("acp_model_text", "Model: requesting...")
         dpg.set_value("workspace_status_text", "Workspace: requesting...")
         dpg.set_value("session_capabilities_text", "Unknown")
         self._update_controls()
@@ -1374,6 +1536,14 @@ class HarnessGUI:
         self._append(f"You: {text}\n\nAgent: ")
         self._update_controls()
         self._active_worker().send_prompt(text)
+
+    def _close_thought_block(self) -> None:
+        """Close an open thinking block before rendering subsequent output."""
+        if not self._thought_open:
+            return
+        prefix = "" if self._transcript_raw.endswith("\n") else "\n"
+        self._append(f"{prefix}[/Thinking]\n")
+        self._thought_open = False
 
     def _append(self, text: str) -> None:
         """Append text to the raw transcript buffer.

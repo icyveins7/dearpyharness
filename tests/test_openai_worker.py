@@ -36,6 +36,7 @@ class _FakeOpenAIServer:
         """Start a local HTTP server on an ephemeral loopback port."""
         self.requests: list[_RecordedRequest] = []
         self.fail_next = False
+        self.next_chunks: list[dict[str, Any]] | None = None
         parent = self
 
         class _Handler(BaseHTTPRequestHandler):
@@ -65,11 +66,15 @@ class _FakeOpenAIServer:
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
                 last_user = payload["messages"][-1]["content"]
-                chunks = [
-                    {"choices": [{"index": 0, "delta": {"content": "Echo: "}}]},
-                    {"choices": [{"index": 0, "delta": {"content": last_user}}]},
-                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-                ]
+                if parent.next_chunks is not None:
+                    chunks = parent.next_chunks
+                    parent.next_chunks = None
+                else:
+                    chunks = [
+                        {"choices": [{"index": 0, "delta": {"content": "Echo: "}}]},
+                        {"choices": [{"index": 0, "delta": {"content": last_user}}]},
+                        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                    ]
                 for chunk in chunks:
                     self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
                 self.wfile.write(b"data: [DONE]\n\n")
@@ -181,6 +186,46 @@ class OpenAIClientWorkerTests(unittest.TestCase):
             worker.send_prompt("ping")
             _drain_until(events, "turn_finished")
             self.assertEqual(server.requests[0].authorization, "Bearer no-key")
+            worker.disconnect()
+            _drain_until(events, "disconnected")
+        finally:
+            worker.close()
+            server.close()
+
+    def test_streams_reasoning_fields_and_think_tags_separately_from_history(self) -> None:
+        """Emit ``thought_chunk`` for reasoning fields and ``<think>`` tags without polluting history."""
+        server = _FakeOpenAIServer()
+        events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        worker = _OpenAIClientWorker(events)
+        try:
+            worker.connect(server.base_url, "key", "reasoner")
+            _drain_until(events, "connected")
+
+            server.next_chunks = [
+                {"choices": [{"index": 0, "delta": {"reasoning_content": "first "}}]},
+                {"choices": [{"index": 0, "delta": {"reasoning": "thought"}}]},
+                {"choices": [{"index": 0, "delta": {"content": "<thi"}}]},
+                {"choices": [{"index": 0, "delta": {"content": "nk>inner</thi"}}]},
+                {"choices": [{"index": 0, "delta": {"content": "nk>Final answer"}}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            ]
+            worker.send_prompt("q1")
+            turn_one = _drain_until(events, "turn_finished")
+            thoughts = "".join(payload for kind, payload in turn_one if kind == "thought_chunk")
+            answer = "".join(payload for kind, payload in turn_one if kind == "agent_chunk")
+            self.assertEqual(thoughts, "first thoughtinner")
+            self.assertEqual(answer, "Final answer")
+
+            worker.send_prompt("q2")
+            _drain_until(events, "turn_finished")
+            self.assertEqual(
+                server.requests[1].body["messages"],
+                [
+                    {"role": "user", "content": "q1"},
+                    {"role": "assistant", "content": "Final answer"},
+                    {"role": "user", "content": "q2"},
+                ],
+            )
             worker.disconnect()
             _drain_until(events, "disconnected")
         finally:
