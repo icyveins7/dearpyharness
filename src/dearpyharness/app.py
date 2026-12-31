@@ -6,7 +6,6 @@ import asyncio
 import base64
 import json
 import queue
-import re
 import threading
 import uuid
 from pathlib import Path
@@ -32,6 +31,8 @@ from acp.schema import (
 )
 from acp.ws import create_websocket_stream
 from openai import AsyncOpenAI
+
+from dearpyharness.conversation import ConversationPane
 
 _MODE_ACP = "ACP"
 _MODE_OPENAI = "OpenAI-compatible"
@@ -931,10 +932,7 @@ class HarnessGUI:
         self._workspace_file_remove_tags: list[str] = []
         self._permission_queue: list[dict[str, Any]] = []
         self._active_permission_request: dict[str, Any] | None = None
-        self._transcript_raw = ""
-        self._transcript_wrap = 0
-        self._transcript_dirty = True
-        self._scroll_pending = False
+        self._conversation = ConversationPane()
 
     def _active_worker(self) -> _ACPClientWorker | _OpenAIClientWorker:
         """Return the worker for the currently selected connection mode.
@@ -1031,29 +1029,7 @@ class HarnessGUI:
                         wrap=840,
                     )
             dpg.add_text("Conversation")
-            with dpg.child_window(
-                tag="transcript_panel",
-                width=-1,
-                height=-156,
-                border=True,
-            ):
-                dpg.add_input_text(
-                    label="",
-                    tag="transcript_text",
-                    multiline=True,
-                    readonly=True,
-                    width=-1,
-                    height=200,
-                )
-            with dpg.theme() as transcript_theme:
-                with dpg.theme_component(dpg.mvInputText):
-                    dpg.add_theme_color(dpg.mvThemeCol_FrameBg, (0, 0, 0, 0))
-                    dpg.add_theme_color(dpg.mvThemeCol_Border, (0, 0, 0, 0))
-                    dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 0, 0)
-            dpg.bind_item_theme("transcript_text", transcript_theme)
-            with dpg.item_handler_registry(tag="transcript_resize_handler"):
-                dpg.add_item_resize_handler(callback=self._on_transcript_resize)
-            dpg.bind_item_handler_registry("transcript_panel", "transcript_resize_handler")
+            self._conversation.build(height=-156)
             dpg.add_text("Message")
             dpg.add_input_text(
                 label="",
@@ -1133,10 +1109,10 @@ class HarnessGUI:
                 self._connected = True
                 if self._mode == _MODE_ACP:
                     dpg.set_value("connection_status", f"Connected · session {payload}")
-                    self._append(f"Connected to ACP session {payload}\n\n")
+                    self._conversation.append(f"Connected to ACP session {payload}\n\n")
                 else:
                     dpg.set_value("connection_status", f"Connected · {payload}")
-                    self._append(f"Connected to {payload}\n\n")
+                    self._conversation.append(f"Connected to {payload}\n\n")
                 focus_message = True
             elif event == "workspace":
                 dpg.set_value("workspace_status_text", f"Workspace: {payload['path']}")
@@ -1162,23 +1138,20 @@ class HarnessGUI:
                 self._show_next_permission_request()
             elif event == "thought_chunk":
                 if not self._thought_open:
-                    prefix = (
-                        ""
-                        if not self._transcript_raw or self._transcript_raw.endswith("\n")
-                        else "\n"
-                    )
-                    self._append(f"{prefix}[Thinking]\n")
+                    raw = self._conversation.raw_text
+                    prefix = "" if not raw or raw.endswith("\n") else "\n"
+                    self._conversation.append(f"{prefix}[Thinking]\n")
                     self._thought_open = True
-                self._append(payload)
+                self._conversation.append(payload)
             elif event == "agent_chunk":
                 self._close_thought_block()
                 if not self._agent_turn_open:
-                    self._append("Agent: ")
+                    self._conversation.append("Agent: ")
                     self._agent_turn_open = True
-                self._append(payload)
+                self._conversation.append(payload)
             elif event in ("tool_call", "tool_call_update"):
                 self._close_thought_block()
-                self._append(f"{payload}\n")
+                self._conversation.append(f"{payload}\n")
             elif event == "error":
                 self._close_thought_block()
                 dpg.set_value("connection_status", "Connection error")
@@ -1186,18 +1159,18 @@ class HarnessGUI:
                     dpg.set_value("acp_model_text", "Model: unavailable")
                 if dpg.get_value("workspace_status_text") == "Workspace: requesting...":
                     dpg.set_value("workspace_status_text", "Workspace: unavailable")
-                self._append(f"\n[Error] {payload}\n")
+                self._conversation.append(f"\n[Error] {payload}\n")
             elif event == "turn_finished":
                 self._close_thought_block()
                 if self._agent_turn_open:
-                    self._append("\n\n")
+                    self._conversation.append("\n\n")
                 self._agent_turn_open = False
                 self._sending = False
                 focus_message = True
             elif event == "disconnected":
                 self._close_thought_block()
                 if self._agent_turn_open:
-                    self._append("\n\n")
+                    self._conversation.append("\n\n")
                 self._connecting = False
                 self._connected = False
                 self._sending = False
@@ -1209,7 +1182,7 @@ class HarnessGUI:
                 self._clear_permission_requests()
 
         self._update_controls()
-        self._update_transcript_wrap()
+        self._conversation.update()
         if focus_message and self._connected:
             dpg.focus_item("message_input")
 
@@ -1540,7 +1513,7 @@ class HarnessGUI:
         self._sending = True
         self._agent_turn_open = True
         dpg.set_value("message_input", "")
-        self._append(f"You: {text}\n\nAgent: ")
+        self._conversation.append(f"You: {text}\n\nAgent: ")
         self._update_controls()
         self._active_worker().send_prompt(text)
 
@@ -1548,99 +1521,13 @@ class HarnessGUI:
         """Close an open thinking block before rendering subsequent output."""
         if not self._thought_open:
             return
-        prefix = "" if self._transcript_raw.endswith("\n") else "\n"
-        self._append(f"{prefix}[/Thinking]\n")
+        prefix = "" if self._conversation.raw_text.endswith("\n") else "\n"
+        self._conversation.append(f"{prefix}[/Thinking]\n")
         self._thought_open = False
-
-    def _append(self, text: str) -> None:
-        """Append text to the raw transcript buffer.
-
-        Parameters
-        ----------
-        text : str
-            Text to append.
-        """
-        self._transcript_raw += text
-        self._transcript_dirty = True
-        self._scroll_pending = True
 
     def scroll_transcript_to_bottom(self) -> None:
         """Scroll after transcript layout has updated for the current frame."""
-        if self._scroll_pending:
-            maximum = dpg.get_y_scroll_max("transcript_panel")
-            dpg.set_y_scroll("transcript_panel", maximum, when=dpg.mvSetScrollFlags_Both)
-            self._scroll_pending = False
-
-    def _update_transcript_wrap(self) -> None:
-        """Reflow the selectable transcript to its current pixel width."""
-        width = dpg.get_item_rect_size("transcript_text")[0]
-        if width <= 0 or not self._transcript_raw:
-            return
-        wrap_width = max(120, int(width) - 12)
-        if wrap_width == self._transcript_wrap and not self._transcript_dirty:
-            return
-
-        wrapped = self._wrap_transcript(self._transcript_raw, wrap_width)
-        dpg.set_value("transcript_text", wrapped)
-        line_height = dpg.get_text_size("Ag", font="app_font")[1]
-        line_count = wrapped.count("\n") + 1
-        panel_height = int(dpg.get_item_rect_size("transcript_panel")[1])
-        # Keep the input taller than its text so the parent owns vertical scrolling.
-        dpg.configure_item(
-            "transcript_text",
-            height=max(120, panel_height, int(line_height * line_count + 40)),
-        )
-        self._transcript_wrap = wrap_width
-        self._transcript_dirty = False
-
-    def _wrap_transcript(self, text: str, max_width: int) -> str:
-        """Insert display line breaks using the active font's pixel metrics.
-
-        Parameters
-        ----------
-        text : str
-            Original transcript text.
-        max_width : int
-            Maximum line width in pixels.
-
-        Returns
-        -------
-        str
-            Transcript wrapped at word boundaries.
-        """
-        wrapped_lines: list[str] = []
-        for paragraph in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-            if not paragraph:
-                wrapped_lines.append("")
-                continue
-
-            indent = paragraph[: len(paragraph) - len(paragraph.lstrip(" \t"))]
-            current_line = ""
-            for token in re.findall(r"\s+|\S+", paragraph):
-                candidate = current_line + token
-                line_width = dpg.get_text_size(candidate, font="app_font")[0]
-                if current_line.strip() and not token.isspace() and line_width > max_width:
-                    wrapped_lines.append(current_line.rstrip())
-                    current_line = indent + token.lstrip()
-                else:
-                    current_line = candidate
-            wrapped_lines.append(current_line)
-
-        return "\n".join(wrapped_lines)
-
-    def _on_transcript_resize(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Mark the transcript for reflow after its panel resizes.
-
-        Parameters
-        ----------
-        sender : Any
-            Dear PyGui sender identifier.
-        app_data : Any
-            Resize event data.
-        user_data : Any
-            Optional callback data.
-        """
-        self._transcript_dirty = True
+        self._conversation.scroll_to_bottom()
 
     def _update_controls(self) -> None:
         """Enable controls according to connection and prompt state."""
