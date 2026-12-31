@@ -40,7 +40,24 @@ class _FakeOpenAIServer:
         parent = self
 
         class _Handler(BaseHTTPRequestHandler):
-            """Serve streaming SSE chat completion responses."""
+            """Serve streaming SSE chat completion and model list responses."""
+
+            def do_GET(self) -> None:
+                """Handle ``GET /v1/models`` requests."""
+                body = json.dumps(
+                    {
+                        "object": "list",
+                        "data": [
+                            {"id": "zeta-model", "object": "model"},
+                            {"id": "alpha-model", "object": "model"},
+                        ],
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
             def do_POST(self) -> None:
                 """Handle ``POST /v1/chat/completions`` requests."""
@@ -228,6 +245,20 @@ class OpenAIClientWorkerTests(unittest.TestCase):
             )
             worker.disconnect()
             _drain_until(events, "disconnected")
+        finally:
+            worker.close()
+            server.close()
+
+    def test_list_models_returns_sorted_ids(self) -> None:
+        """Fetch and sort available model IDs from ``GET /models``."""
+        server = _FakeOpenAIServer()
+        events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        worker = _OpenAIClientWorker(events)
+        try:
+            worker.list_models(server.base_url, "")
+            drained = _drain_until(events, "openai_models_done")
+            models_event = next(payload for kind, payload in drained if kind == "openai_models")
+            self.assertEqual(models_event, ["alpha-model", "zeta-model"])
         finally:
             worker.close()
             server.close()

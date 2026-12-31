@@ -8,6 +8,7 @@ import json
 import queue
 import threading
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -89,6 +90,114 @@ def _format_session_capabilities(agent_capabilities: AgentCapabilities | None) -
     return "\n".join(lines)
 
 
+def _extract_acp_select_info(
+    config_options: list[Any] | None,
+    category: str,
+    fallback_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Extract active selection and options for an ACP select config option.
+
+    Parameters
+    ----------
+    config_options : list[Any] | None
+        Configuration options returned by ``session/new`` or ``config_option_update``.
+    category : str
+        ACP config option category to match.
+    fallback_id : str | None, optional
+        Fallback option ``id`` to match if ``category`` is omitted.
+
+    Returns
+    -------
+    dict[str, Any] | None
+        Mapping with ``config_id``, ``current_value``, ``current_label``, and
+        ``options`` (list of ``(value, label)`` pairs), or ``None`` if absent.
+    """
+    if not config_options:
+        return None
+
+    select_options = [
+        option for option in config_options if isinstance(option, SessionConfigOptionSelect)
+    ]
+    matched = next(
+        (option for option in select_options if option.category == category),
+        None,
+    )
+    if matched is None and fallback_id is not None:
+        matched = next(
+            (option for option in select_options if option.id == fallback_id),
+            None,
+        )
+    if matched is None or not matched.current_value:
+        return None
+
+    current_value = matched.current_value
+    choices = []
+    for item in matched.options:
+        if isinstance(item, SessionConfigSelectGroup):
+            choices.extend(item.options)
+        else:
+            choices.append(item)
+
+    name_counts: dict[str, int] = {}
+    for choice in choices:
+        if choice.name:
+            name_counts[choice.name] = name_counts.get(choice.name, 0) + 1
+
+    options: list[tuple[str, str]] = []
+    current_label = current_value
+    for choice in choices:
+        if choice.name and name_counts.get(choice.name, 0) == 1:
+            label = choice.name
+        elif choice.name and choice.name.casefold() != choice.value.casefold():
+            label = f"{choice.name} ({choice.value})"
+        else:
+            label = choice.name or choice.value
+        options.append((choice.value, label))
+        if choice.value == current_value:
+            current_label = label
+
+    return {
+        "config_id": matched.id,
+        "current_value": current_value,
+        "current_label": current_label,
+        "options": options,
+    }
+
+
+def _extract_acp_model_info(config_options: list[Any] | None) -> dict[str, Any] | None:
+    """Extract the active model and available model options from ACP config options.
+
+    Parameters
+    ----------
+    config_options : list[Any] | None
+        Configuration options returned by ``session/new`` or ``config_option_update``.
+
+    Returns
+    -------
+    dict[str, Any] | None
+        Mapping with ``config_id``, ``current_value``, ``current_label``, and
+        ``options`` (list of ``(value, label)`` pairs), or ``None`` if not advertised.
+    """
+    return _extract_acp_select_info(config_options, "model", "model")
+
+
+def _extract_acp_thought_info(config_options: list[Any] | None) -> dict[str, Any] | None:
+    """Extract the active thinking level and options from ACP config options.
+
+    Parameters
+    ----------
+    config_options : list[Any] | None
+        Configuration options returned by ``session/new`` or ``config_option_update``.
+
+    Returns
+    -------
+    dict[str, Any] | None
+        Mapping with ``config_id``, ``current_value``, ``current_label``, and
+        ``options`` (list of ``(value, label)`` pairs), or ``None`` if not advertised.
+    """
+    return _extract_acp_select_info(config_options, "thought_level", "thought_level")
+
+
 def _extract_acp_model(config_options: list[Any] | None) -> str | None:
     """Extract the active model label from ACP session config options.
 
@@ -102,36 +211,8 @@ def _extract_acp_model(config_options: list[Any] | None) -> str | None:
     str | None
         Human-readable active model label, or ``None`` if not advertised.
     """
-    if not config_options:
-        return None
-
-    select_options = [
-        option for option in config_options if isinstance(option, SessionConfigOptionSelect)
-    ]
-    model_option = next(
-        (option for option in select_options if option.category == "model"),
-        None,
-    )
-    if model_option is None:
-        model_option = next(
-            (option for option in select_options if option.id == "model"),
-            None,
-        )
-    if model_option is None or not model_option.current_value:
-        return None
-
-    current_value = model_option.current_value
-    choices = []
-    for item in model_option.options:
-        if isinstance(item, SessionConfigSelectGroup):
-            choices.extend(item.options)
-        else:
-            choices.append(item)
-
-    label = next((choice.name for choice in choices if choice.value == current_value), None)
-    if label and label != current_value:
-        return f"{label} ({current_value})"
-    return current_value
+    info = _extract_acp_model_info(config_options)
+    return info["current_label"] if info is not None else None
 
 
 def _format_tool_update(update: ToolCallStart | ToolCallProgress, title: str, label: str) -> str:
@@ -220,9 +301,13 @@ class _HarnessClient(Client):
             if text:
                 self._events.put(("thought_chunk", text))
         elif isinstance(update, ConfigOptionUpdate):
-            model = _extract_acp_model(update.config_options)
-            if model is not None:
-                self._events.put(("acp_model", model))
+            info = _extract_acp_model_info(update.config_options)
+            if info is not None:
+                self._events.put(("acp_model", info["current_label"]))
+                self._events.put(("acp_model_options", info))
+            thought_info = _extract_acp_thought_info(update.config_options)
+            if thought_info is not None:
+                self._events.put(("acp_thought_options", thought_info))
         elif isinstance(update, ToolCallStart):
             line = _format_tool_update(update, update.title, "Tool call")
             details = update.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -407,6 +492,19 @@ class _ACPClientWorker:
         if self._loop is not None:
             asyncio.run_coroutine_threadsafe(self._delete_workspace_file(name), self._loop)
 
+    def set_model(self, config_id: str, value: str) -> None:
+        """Switch the active ACP session model.
+
+        Parameters
+        ----------
+        config_id : str
+            ACP configuration option identifier.
+        value : str
+            Target model identifier.
+        """
+        if self._loop is not None:
+            asyncio.run_coroutine_threadsafe(self._set_model(config_id, value), self._loop)
+
     def respond_to_permission(self, request_id: str, option_id: str | None) -> None:
         """Send a GUI permission decision to the ACP worker loop."""
         client = self._client
@@ -488,8 +586,13 @@ class _ACPClientWorker:
             )
             session = await connection.new_session(cwd=workspace_path)
             self._session_id = session.session_id
-            model = _extract_acp_model(session.config_options)
-            self._events.put(("acp_model", model or "unknown"))
+            info = _extract_acp_model_info(session.config_options)
+            self._events.put(("acp_model", info["current_label"] if info is not None else "unknown"))
+            if info is not None:
+                self._events.put(("acp_model_options", info))
+            thought_info = _extract_acp_thought_info(session.config_options)
+            if thought_info is not None:
+                self._events.put(("acp_thought_options", thought_info))
             await self._refresh_workspace_files()
             self._events.put(
                 (
@@ -592,6 +695,38 @@ class _ACPClientWorker:
             self._events.put(("workspace_file_error", str(exc)))
         finally:
             self._events.put(("workspace_file_done", ""))
+
+    async def _set_model(self, config_id: str, value: str) -> None:
+        """Send ``session/set_config_option`` to switch the active ACP model.
+
+        Parameters
+        ----------
+        config_id : str
+            ACP configuration option identifier.
+        value : str
+            Target model identifier.
+        """
+        try:
+            if self._connection is None or self._session_id is None:
+                raise RuntimeError("Not connected to an ACP session")
+            response = await self._connection.set_config_option(
+                config_id=config_id,
+                session_id=self._session_id,
+                value=value,
+            )
+            info = _extract_acp_model_info(response.config_options)
+            if info is not None:
+                self._events.put(("acp_model", info["current_label"]))
+                self._events.put(("acp_model_options", info))
+            thought_info = _extract_acp_thought_info(response.config_options)
+            if thought_info is not None:
+                self._events.put(("acp_thought_options", thought_info))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._events.put(("error", f"Config change failed: {exc}"))
+        finally:
+            self._events.put(("acp_model_done", ""))
 
     async def _send_prompt(self, text: str) -> None:
         """Send a prompt and report when the turn completes.
@@ -761,6 +896,19 @@ class _OpenAIClientWorker:
         if self._loop is not None:
             asyncio.run_coroutine_threadsafe(self._send_prompt(text), self._loop)
 
+    def list_models(self, endpoint: str, token: str) -> None:
+        """Fetch available model IDs from an OpenAI-compatible endpoint.
+
+        Parameters
+        ----------
+        endpoint : str
+            OpenAI-compatible base URL.
+        token : str
+            Optional API key for the endpoint.
+        """
+        if self._loop is not None:
+            asyncio.run_coroutine_threadsafe(self._list_models(endpoint, token), self._loop)
+
     def close(self) -> None:
         """Stop the OpenAI client and worker thread."""
         if self._loop is None or not self._loop.is_running():
@@ -889,6 +1037,30 @@ class _OpenAIClientWorker:
                 self._prompt_tasks.discard(task)
             self._events.put(("turn_finished", ""))
 
+    async def _list_models(self, endpoint: str, token: str) -> None:
+        """Query ``GET /models`` on an OpenAI-compatible endpoint.
+
+        Parameters
+        ----------
+        endpoint : str
+            OpenAI-compatible base URL.
+        token : str
+            Optional API key for the endpoint.
+        """
+        client = AsyncOpenAI(base_url=endpoint, api_key=token or "no-key")
+        try:
+            page = await client.models.list()
+            model_ids = sorted({item.id for item in page.data if getattr(item, "id", None)})
+            self._events.put(("openai_models", model_ids))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._events.put(("openai_models_error", str(exc)))
+        finally:
+            with suppress(Exception):
+                await client.close()
+            self._events.put(("openai_models_done", ""))
+
     async def _shutdown(self) -> None:
         """Cancel active prompts and close the active OpenAI client."""
         for task in tuple(self._prompt_tasks):
@@ -928,6 +1100,14 @@ class HarnessGUI:
         self._sending = False
         self._active_box_role: str | None = None
         self._workspace_file_busy = False
+        self._acp_model_busy = False
+        self._acp_model_config_id: str | None = None
+        self._acp_model_label: str | None = None
+        self._acp_model_by_label: dict[str, str] = {}
+        self._acp_thought_config_id: str | None = None
+        self._acp_thought_label: str | None = None
+        self._acp_thought_by_label: dict[str, str] = {}
+        self._openai_models_busy = False
         self._workspace_file_remove_tags: list[str] = []
         self._permission_queue: list[dict[str, Any]] = []
         self._active_permission_request: dict[str, Any] | None = None
@@ -965,11 +1145,25 @@ class HarnessGUI:
             )
             with dpg.group(tag="model_group", show=False):
                 dpg.add_text("Model")
-                dpg.add_input_text(
-                    label="",
-                    tag="model",
-                    hint="e.g. gpt-4o-mini, llama3.2",
+                with dpg.group(horizontal=True):
+                    dpg.add_input_text(
+                        label="",
+                        tag="model",
+                        hint="e.g. gpt-4o-mini, llama3.2",
+                        width=-130,
+                    )
+                    dpg.add_button(
+                        label="Fetch models",
+                        tag="fetch_models_button",
+                        callback=self._on_fetch_openai_models,
+                    )
+                dpg.add_text("", tag="openai_model_status", show=False, wrap=840)
+                dpg.add_combo(
+                    items=[],
+                    tag="openai_model_combo",
                     width=-1,
+                    show=False,
+                    callback=self._on_openai_model_picked,
                 )
             with dpg.group(horizontal=True):
                 dpg.add_button(label="Connect", tag="connect_button", callback=self._on_connect)
@@ -993,6 +1187,21 @@ class HarnessGUI:
                     tag="acp_model_text",
                     wrap=840,
                 )
+                with dpg.group(tag="acp_model_row", horizontal=True, show=False):
+                    dpg.add_combo(
+                        items=[],
+                        tag="acp_model_combo",
+                        width=-170,
+                        show=False,
+                        callback=self._on_acp_model_selected,
+                    )
+                    dpg.add_combo(
+                        items=[],
+                        tag="acp_thought_combo",
+                        width=160,
+                        show=False,
+                        callback=self._on_acp_thought_selected,
+                    )
                 dpg.add_text(
                     "Workspace: not connected",
                     tag="workspace_status_text",
@@ -1131,7 +1340,53 @@ class HarnessGUI:
             elif event == "session_capabilities":
                 dpg.set_value("session_capabilities_text", payload)
             elif event == "acp_model":
-                dpg.set_value("acp_model_text", f"Model: {payload}")
+                self._acp_model_label = payload
+                self._refresh_acp_model_text()
+            elif event == "acp_model_options":
+                self._acp_model_config_id = payload["config_id"]
+                self._acp_model_label = payload["current_label"]
+                self._acp_model_by_label = {
+                    label: value for value, label in payload["options"]
+                }
+                labels = [label for _, label in payload["options"]]
+                dpg.configure_item("acp_model_combo", items=labels, show=bool(labels))
+                if payload["current_label"] in self._acp_model_by_label:
+                    dpg.set_value("acp_model_combo", payload["current_label"])
+                self._refresh_acp_model_text()
+                self._sync_acp_model_row()
+            elif event == "acp_thought_options":
+                self._acp_thought_config_id = payload["config_id"]
+                self._acp_thought_label = payload["current_label"]
+                self._acp_thought_by_label = {
+                    label: value for value, label in payload["options"]
+                }
+                labels = [label for _, label in payload["options"]]
+                dpg.configure_item("acp_thought_combo", items=labels, show=bool(labels))
+                if payload["current_label"] in self._acp_thought_by_label:
+                    dpg.set_value("acp_thought_combo", payload["current_label"])
+                self._refresh_acp_model_text()
+                self._sync_acp_model_row()
+            elif event == "acp_model_done":
+                self._acp_model_busy = False
+            elif event == "openai_models":
+                if payload:
+                    dpg.configure_item("openai_model_combo", items=payload, show=True)
+                    current_model = dpg.get_value("model").strip()
+                    if not current_model:
+                        dpg.set_value("model", payload[0])
+                        dpg.set_value("openai_model_combo", payload[0])
+                    elif current_model in payload:
+                        dpg.set_value("openai_model_combo", current_model)
+                    dpg.set_value("openai_model_status", f"Found {len(payload)} model(s)")
+                else:
+                    dpg.configure_item("openai_model_combo", items=[], show=False)
+                    dpg.set_value("openai_model_status", "No models returned by endpoint")
+                dpg.configure_item("openai_model_status", show=True)
+            elif event == "openai_models_error":
+                dpg.set_value("openai_model_status", f"Could not fetch models: {payload}")
+                dpg.configure_item("openai_model_status", show=True)
+            elif event == "openai_models_done":
+                self._openai_models_busy = False
             elif event == "permission_request":
                 self._permission_queue.append(payload)
                 self._show_next_permission_request()
@@ -1148,6 +1403,7 @@ class HarnessGUI:
                 self._conversation.append_to_current(f"{prefix}{payload}\n")
             elif event == "error":
                 self._active_box_role = None
+                self._conversation.finish_active()
                 dpg.set_value("connection_status", "Connection error")
                 if dpg.get_value("acp_model_text") == "Model: requesting...":
                     dpg.set_value("acp_model_text", "Model: unavailable")
@@ -1156,6 +1412,7 @@ class HarnessGUI:
                 self._conversation.start_message("system", f"[Error] {payload}")
             elif event == "turn_finished":
                 self._active_box_role = None
+                self._conversation.finish_active()
                 self._sending = False
                 focus_message = True
             elif event == "disconnected":
@@ -1163,9 +1420,20 @@ class HarnessGUI:
                 self._connected = False
                 self._sending = False
                 self._workspace_file_busy = False
+                self._acp_model_busy = False
+                self._acp_model_config_id = None
+                self._acp_model_label = None
+                self._acp_model_by_label.clear()
+                self._acp_thought_config_id = None
+                self._acp_thought_label = None
+                self._acp_thought_by_label.clear()
                 self._active_box_role = None
+                self._conversation.finish_active()
                 dpg.set_value("connection_status", "Disconnected")
                 dpg.set_value("acp_model_text", "Model: not connected")
+                dpg.configure_item("acp_model_combo", items=[], show=False)
+                dpg.configure_item("acp_thought_combo", items=[], show=False)
+                dpg.configure_item("acp_model_row", show=False)
                 dpg.set_value("session_capabilities_text", "Unknown")
                 self._clear_permission_requests()
 
@@ -1392,6 +1660,124 @@ class HarnessGUI:
             dpg.set_value("connection_status", "Disconnecting...")
             self._active_worker().disconnect()
 
+    def _on_fetch_openai_models(self, sender: Any, app_data: Any, user_data: Any) -> None:
+        """Fetch available model IDs from the entered OpenAI-compatible URL.
+
+        Parameters
+        ----------
+        sender : Any
+            Dear PyGui sender identifier.
+        app_data : Any
+            Dear PyGui callback value.
+        user_data : Any
+            Optional callback data.
+        """
+        if self._mode != _MODE_OPENAI or self._connecting or self._connected or self._openai_models_busy:
+            return
+        endpoint = dpg.get_value("endpoint").strip()
+        token = dpg.get_value("token").strip()
+        if not endpoint:
+            dpg.set_value("openai_model_status", "Enter an OpenAI base URL first")
+            dpg.configure_item("openai_model_status", show=True)
+            return
+        self._openai_models_busy = True
+        dpg.set_value("openai_model_status", "Fetching models...")
+        dpg.configure_item("openai_model_status", show=True)
+        self._update_controls()
+        self._openai_worker.list_models(endpoint, token)
+
+    def _on_openai_model_picked(self, sender: Any, app_data: Any, user_data: Any) -> None:
+        """Populate the OpenAI model input when a fetched model is selected.
+
+        Parameters
+        ----------
+        sender : Any
+            Dear PyGui sender identifier.
+        app_data : Any
+            Selected model identifier.
+        user_data : Any
+            Optional callback data.
+        """
+        if isinstance(app_data, str) and app_data:
+            dpg.set_value("model", app_data)
+
+    def _on_acp_model_selected(self, sender: Any, app_data: Any, user_data: Any) -> None:
+        """Switch the active ACP session model when the user picks one.
+
+        Parameters
+        ----------
+        sender : Any
+            Dear PyGui sender identifier.
+        app_data : Any
+            Selected display label.
+        user_data : Any
+            Optional callback data.
+        """
+        if (
+            self._mode != _MODE_ACP
+            or not self._connected
+            or self._sending
+            or self._acp_model_busy
+            or self._acp_model_config_id is None
+        ):
+            return
+        selected = dpg.get_value("acp_model_combo")
+        value = self._acp_model_by_label.get(selected)
+        if not value:
+            return
+        self._acp_model_busy = True
+        dpg.set_value("acp_model_text", f"Model: switching to {selected}...")
+        self._update_controls()
+        self._acp_worker.set_model(self._acp_model_config_id, value)
+
+    def _on_acp_thought_selected(self, sender: Any, app_data: Any, user_data: Any) -> None:
+        """Switch the active ACP thinking level when the user picks one.
+
+        Parameters
+        ----------
+        sender : Any
+            Dear PyGui sender identifier.
+        app_data : Any
+            Selected display label.
+        user_data : Any
+            Optional callback data.
+        """
+        if (
+            self._mode != _MODE_ACP
+            or not self._connected
+            or self._sending
+            or self._acp_model_busy
+            or self._acp_thought_config_id is None
+        ):
+            return
+        selected = dpg.get_value("acp_thought_combo")
+        value = self._acp_thought_by_label.get(selected)
+        if not value:
+            return
+        self._acp_model_busy = True
+        dpg.set_value(
+            "acp_model_text",
+            f"Model: {self._acp_model_label or 'unknown'} · Thinking: switching to {selected}...",
+        )
+        self._update_controls()
+        self._acp_worker.set_model(self._acp_thought_config_id, value)
+
+    def _refresh_acp_model_text(self) -> None:
+        """Update the ACP model and thinking status text."""
+        if not self._acp_model_label:
+            return
+        text = f"Model: {self._acp_model_label}"
+        if self._acp_thought_label:
+            text += f" · Thinking: {self._acp_thought_label}"
+        dpg.set_value("acp_model_text", text)
+
+    def _sync_acp_model_row(self) -> None:
+        """Adjust widths and visibility for the ACP model and thinking row."""
+        has_model = bool(self._acp_model_by_label)
+        has_thought = bool(self._acp_thought_by_label)
+        dpg.configure_item("acp_model_combo", width=-170 if has_thought else -1)
+        dpg.configure_item("acp_model_row", show=has_model or has_thought)
+
     def _on_workspace_upload(self, sender: Any, app_data: Any, user_data: Any) -> None:
         """Open the local file picker for workspace uploads.
 
@@ -1531,11 +1917,26 @@ class HarnessGUI:
             and not self._sending
             and not self._workspace_file_busy
         )
+        can_switch_acp_model = (
+            self._mode == _MODE_ACP
+            and self._connected
+            and not self._sending
+            and not self._acp_model_busy
+        )
+        can_fetch_openai_models = (
+            self._mode == _MODE_OPENAI
+            and not active
+            and not self._openai_models_busy
+        )
         dpg.configure_item("connection_mode", enabled=not active)
         dpg.configure_item("connect_button", enabled=not active)
         dpg.configure_item("disconnect_button", enabled=active)
         dpg.configure_item("endpoint", enabled=not active)
         dpg.configure_item("model", enabled=not active)
+        dpg.configure_item("fetch_models_button", enabled=can_fetch_openai_models)
+        dpg.configure_item("openai_model_combo", enabled=not active and not self._openai_models_busy)
+        dpg.configure_item("acp_model_combo", enabled=can_switch_acp_model)
+        dpg.configure_item("acp_thought_combo", enabled=can_switch_acp_model)
         dpg.configure_item("token", enabled=not active)
         dpg.configure_item("message_input", enabled=can_send)
         dpg.configure_item("send_button", enabled=can_send)
