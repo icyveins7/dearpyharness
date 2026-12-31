@@ -58,6 +58,10 @@ class ConversationPaneTests(unittest.TestCase):
         self.assertTrue(dpg.does_item_exist(box))
         self.assertTrue(dpg.does_item_exist("think_test_msg_0_header"))
         self.assertFalse(dpg.get_value("think_test_msg_0_header"))
+        self.assertTrue(dpg.get_item_configuration("think_test_msg_0_spinner")["show"])
+
+        pane.start_message("agent", "final")
+        self.assertFalse(dpg.get_item_configuration("think_test_msg_0_spinner")["show"])
 
     def test_harness_gui_routes_events_into_separate_turn_boxes(self) -> None:
         """Route connected, user, thinking/model, and next-turn events into separate boxes."""

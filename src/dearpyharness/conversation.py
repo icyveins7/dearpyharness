@@ -30,10 +30,12 @@ class _MessageEntry:
     box_tag: str
     text_tag: str
     header_tag: str | None = None
+    spinner_tag: str | None = None
     raw_text: str = ""
     wrap_width: int = 0
     dirty: bool = True
     last_open: bool | None = None
+    is_active: bool = False
 
 
 class ConversationPane:
@@ -157,21 +159,35 @@ class ConversationPane:
         str
             Dear PyGui tag of the created message box.
         """
+        self.finish_active()
         index = len(self._messages)
-        header_tag = f"{self._tag_prefix}_msg_{index}_header" if role == "thinking" else None
+        is_thinking = role == "thinking"
+        header_tag = f"{self._tag_prefix}_msg_{index}_header" if is_thinking else None
+        spinner_tag = f"{self._tag_prefix}_msg_{index}_spinner" if is_thinking else None
         entry = _MessageEntry(
             role=role,
             box_tag=f"{self._tag_prefix}_msg_{index}",
             text_tag=f"{self._tag_prefix}_msg_{index}_text",
             header_tag=header_tag,
+            spinner_tag=spinner_tag,
             raw_text=text,
             dirty=True,
+            is_active=is_thinking,
         )
         self._messages.append(entry)
         if self._built:
             self._mount_message(entry)
         self._scroll_pending = True
         return entry.box_tag
+
+    def finish_active(self) -> None:
+        """Hide any active thinking spinner on existing message boxes."""
+        for entry in self._messages:
+            if not entry.is_active:
+                continue
+            entry.is_active = False
+            if self._built and entry.spinner_tag is not None:
+                dpg.configure_item(entry.spinner_tag, show=False)
 
     def append_to_current(self, text: str) -> None:
         """Append text to the most recent message box.
@@ -253,20 +269,30 @@ class ConversationPane:
             no_scroll_with_mouse=True,
         ):
             if entry.header_tag is not None:
-                with dpg.collapsing_header(
-                    label=header,
-                    tag=entry.header_tag,
-                    default_open=False,
-                ):
-                    dpg.add_input_text(
-                        label="",
-                        tag=entry.text_tag,
-                        default_value=entry.raw_text,
-                        multiline=True,
-                        readonly=True,
-                        width=-1,
-                        height=32,
-                    )
+                with dpg.group(horizontal=True):
+                    if entry.spinner_tag is not None:
+                        dpg.add_loading_indicator(
+                            tag=entry.spinner_tag,
+                            radius=1.5,
+                            thickness=1.5,
+                            color=header_color,
+                            secondary_color=(70, 95, 75, 255),
+                            show=entry.is_active,
+                        )
+                    with dpg.collapsing_header(
+                        label=header,
+                        tag=entry.header_tag,
+                        default_open=False,
+                    ):
+                        dpg.add_input_text(
+                            label="",
+                            tag=entry.text_tag,
+                            default_value=entry.raw_text,
+                            multiline=True,
+                            readonly=True,
+                            width=-1,
+                            height=32,
+                        )
                 if self._thinking_header_theme is not None:
                     dpg.bind_item_theme(entry.header_tag, self._thinking_header_theme)
             else:
