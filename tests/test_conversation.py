@@ -48,6 +48,17 @@ class ConversationPaneTests(unittest.TestCase):
         for box in (user_box, agent_box_1, user_box_2, agent_box_2):
             self.assertTrue(dpg.does_item_exist(box))
 
+    def test_thinking_box_uses_collapsed_header_by_default(self) -> None:
+        """Create thinking boxes with a collapsing header that starts collapsed."""
+        window = dpg.add_window(label="Test", width=600, height=400)
+        pane = ConversationPane(tag_prefix="think_test")
+        pane.build(parent=window, height=-1)
+
+        box = pane.start_message("thinking", "line 1\nline 2")
+        self.assertTrue(dpg.does_item_exist(box))
+        self.assertTrue(dpg.does_item_exist("think_test_msg_0_header"))
+        self.assertFalse(dpg.get_value("think_test_msg_0_header"))
+
     def test_harness_gui_routes_events_into_separate_turn_boxes(self) -> None:
         """Route connected, user, thinking/model, and next-turn events into separate boxes."""
         gui = HarnessGUI()

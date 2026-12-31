@@ -29,9 +29,11 @@ class _MessageEntry:
     role: str
     box_tag: str
     text_tag: str
+    header_tag: str | None = None
     raw_text: str = ""
     wrap_width: int = 0
     dirty: bool = True
+    last_open: bool | None = None
 
 
 class ConversationPane:
@@ -57,6 +59,7 @@ class ConversationPane:
         self._last_panel_width = 0
         self._role_themes: dict[str, int | str] = {}
         self._text_theme: int | str | None = None
+        self._thinking_header_theme: int | str | None = None
 
     @property
     def messages(self) -> list[tuple[str, str]]:
@@ -120,6 +123,16 @@ class ConversationPane:
                     dpg.add_theme_color(dpg.mvThemeCol_ChildBg, bg_color)
             self._role_themes[role] = box_theme
 
+        _, thinking_header_color = _ROLE_COLORS["thinking"]
+        thinking_bg, _ = _ROLE_COLORS["thinking"]
+        with dpg.theme() as header_theme:
+            with dpg.theme_component(dpg.mvCollapsingHeader):
+                dpg.add_theme_color(dpg.mvThemeCol_Text, thinking_header_color)
+                dpg.add_theme_color(dpg.mvThemeCol_Header, thinking_bg)
+                dpg.add_theme_color(dpg.mvThemeCol_HeaderHovered, (46, 52, 64, 255))
+                dpg.add_theme_color(dpg.mvThemeCol_HeaderActive, (56, 63, 78, 255))
+        self._thinking_header_theme = header_theme
+
         with dpg.item_handler_registry(tag=self._handler_tag):
             dpg.add_item_resize_handler(callback=self._on_resize)
         dpg.bind_item_handler_registry(self._panel_tag, self._handler_tag)
@@ -145,10 +158,12 @@ class ConversationPane:
             Dear PyGui tag of the created message box.
         """
         index = len(self._messages)
+        header_tag = f"{self._tag_prefix}_msg_{index}_header" if role == "thinking" else None
         entry = _MessageEntry(
             role=role,
             box_tag=f"{self._tag_prefix}_msg_{index}",
             text_tag=f"{self._tag_prefix}_msg_{index}_text",
+            header_tag=header_tag,
             raw_text=text,
             dirty=True,
         )
@@ -195,6 +210,17 @@ class ConversationPane:
 
         line_height = dpg.get_text_size("Ag", font=self._font)[1]
         for entry in self._messages:
+            if entry.header_tag is not None:
+                is_open = bool(dpg.get_value(entry.header_tag))
+                if not is_open:
+                    if entry.last_open is not False:
+                        dpg.configure_item(entry.box_tag, height=int(line_height + 24))
+                        entry.last_open = False
+                    continue
+                if entry.last_open is False:
+                    entry.dirty = True
+                entry.last_open = True
+
             text_width = int(dpg.get_item_rect_size(entry.text_tag)[0])
             effective_width = text_width if text_width > 0 else max(120, panel_width - 48)
             wrap_width = max(120, effective_width - 12)
@@ -205,7 +231,8 @@ class ConversationPane:
             dpg.set_value(entry.text_tag, wrapped)
             line_count = wrapped.count("\n") + 1
             text_height = max(int(line_height + 12), int(line_height * line_count + 12))
-            box_height = int(line_height + 4 + text_height + 20)
+            header_height = int(line_height + (10 if entry.header_tag is not None else 4))
+            box_height = int(header_height + text_height + 20)
             dpg.configure_item(entry.text_tag, height=text_height)
             dpg.configure_item(entry.box_tag, height=box_height)
             entry.wrap_width = wrap_width
@@ -215,25 +242,44 @@ class ConversationPane:
         """Create Dear PyGui widgets for a message box inside the pane."""
         header = _ROLE_LABELS.get(entry.role, entry.role.title())
         _, header_color = _ROLE_COLORS.get(entry.role, ((34, 38, 46, 255), (220, 220, 220, 255)))
+        initial_height = 40 if entry.header_tag is not None else 64
         with dpg.child_window(
             tag=entry.box_tag,
             parent=self._panel_tag,
             width=-1,
-            height=64,
+            height=initial_height,
             border=True,
             no_scrollbar=True,
             no_scroll_with_mouse=True,
         ):
-            dpg.add_text(header, color=header_color)
-            dpg.add_input_text(
-                label="",
-                tag=entry.text_tag,
-                default_value=entry.raw_text,
-                multiline=True,
-                readonly=True,
-                width=-1,
-                height=32,
-            )
+            if entry.header_tag is not None:
+                with dpg.collapsing_header(
+                    label=header,
+                    tag=entry.header_tag,
+                    default_open=False,
+                ):
+                    dpg.add_input_text(
+                        label="",
+                        tag=entry.text_tag,
+                        default_value=entry.raw_text,
+                        multiline=True,
+                        readonly=True,
+                        width=-1,
+                        height=32,
+                    )
+                if self._thinking_header_theme is not None:
+                    dpg.bind_item_theme(entry.header_tag, self._thinking_header_theme)
+            else:
+                dpg.add_text(header, color=header_color)
+                dpg.add_input_text(
+                    label="",
+                    tag=entry.text_tag,
+                    default_value=entry.raw_text,
+                    multiline=True,
+                    readonly=True,
+                    width=-1,
+                    height=32,
+                )
         if entry.role in self._role_themes:
             dpg.bind_item_theme(entry.box_tag, self._role_themes[entry.role])
         if self._text_theme is not None:
